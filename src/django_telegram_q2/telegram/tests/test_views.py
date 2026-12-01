@@ -68,11 +68,14 @@ class WebhookViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
 
     def test_skips_update_without_message(self):
-        response = self._post({})
+        response = self._post({"update_id": 1})
         self.assertEqual(response.status_code, 200)
 
     def test_skips_unsupported_update_before_authentication(self):
-        response = self._post({}, secret="")
+        response = self._post(
+            {"update_id": 1, "edited_message": self._message(text="hello")},
+            secret="",
+        )
         self.assertEqual(response.status_code, 200)
 
     def test_skips_update_without_text(self):

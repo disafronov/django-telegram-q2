@@ -1,13 +1,13 @@
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramConflictError,
     TelegramServerError,
 )
-from aiogram.methods import GetUpdates
+from aiogram.methods import GetUpdates, SetMessageReaction
 from aiogram.types import Update, WebhookInfo
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -85,7 +85,7 @@ class PipelineTaskBranchTests(TestCase):
 
         self.assertFalse(Job.objects.exists())
 
-    @patch("aiogram.Bot.get_updates", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_updates", autospec=True)
     def test_ingest_skips_when_offset_already_advanced(self, get_updates):
         self.bot.telegram_update_offset = 100
         self.bot.save(update_fields=["telegram_update_offset"])
@@ -115,17 +115,21 @@ class PipelineTaskBranchTests(TestCase):
         self.assertEqual(self.bot.telegram_update_offset, 20)
         self.assertFalse(Job.objects.exists())
 
-    @patch("aiogram.Bot.get_updates", new_callable=AsyncMock, return_value=[])
+    @patch("aiogram.Bot.get_updates", autospec=True, return_value=[])
     def test_ingest_no_updates_leaves_offset_unchanged(self, get_updates):
         telegram_ingest()
 
         self.bot.refresh_from_db()
         self.assertEqual(self.bot.telegram_update_offset, 0)
-        get_updates.assert_awaited_once_with(offset=None, timeout=10)
+        get_updates.assert_awaited_once()
+        self.assertEqual(
+            get_updates.await_args.kwargs,
+            {"offset": None, "timeout": 10},
+        )
 
     @patch(
         "aiogram.Bot.get_updates",
-        new_callable=AsyncMock,
+        autospec=True,
         return_value=[Update(update_id=10)],
     )
     def test_ingest_with_only_non_message_updates_creates_no_jobs(self, get_updates):
@@ -135,7 +139,7 @@ class PipelineTaskBranchTests(TestCase):
         self.assertEqual(self.bot.telegram_update_offset, 11)
         self.assertFalse(Job.objects.exists())
 
-    @patch("aiogram.Bot.get_updates", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_updates", autospec=True)
     def test_ingest_ignores_non_prompt_messages(self, get_updates):
         get_updates.return_value = [
             make_update(10, text="/start", message_id=7),
@@ -154,7 +158,7 @@ class PipelineTaskBranchTests(TestCase):
         self.assertFalse(Job.objects.exists())
 
     @patch("django_telegram_q2.telegram.tasks.logger")
-    @patch("aiogram.Bot.get_updates", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_updates", autospec=True)
     def test_ingest_skips_non_message_update(self, get_updates, logger):
         get_updates.return_value = [Update(update_id=10), make_update(11)]
 
@@ -165,7 +169,7 @@ class PipelineTaskBranchTests(TestCase):
         self.bot.refresh_from_db()
         self.assertEqual(self.bot.telegram_update_offset, 12)
 
-    @patch("aiogram.Bot.get_updates", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_updates", autospec=True)
     def test_ingest_skips_update_already_accepted_by_webhook(self, get_updates):
         update = make_update(11)
         accept_telegram_update(self.bot, update)
@@ -181,7 +185,7 @@ class PipelineTaskBranchTests(TestCase):
         self.assertEqual(self.bot.telegram_update_offset, 12)
 
     @patch("django_telegram_q2.telegram.tasks.logger")
-    @patch("aiogram.Bot.get_updates", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_updates", autospec=True)
     def test_ingest_logs_bot_failure(self, get_updates, logger):
         get_updates.side_effect = TelegramServerError(GetUpdates(), "telegram down")
 
@@ -190,7 +194,7 @@ class PipelineTaskBranchTests(TestCase):
         logger.error.assert_called_once()
 
     @patch("django_telegram_q2.telegram.tasks.logger")
-    @patch("aiogram.Bot.get_updates", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_updates", autospec=True)
     def test_ingest_logs_warning_on_409_conflict(self, get_updates, logger):
         get_updates.side_effect = TelegramConflictError(
             GetUpdates(), "Conflict: terminated by setWebhook request"
@@ -202,8 +206,8 @@ class PipelineTaskBranchTests(TestCase):
         logger.error.assert_not_called()
 
     @patch("django_telegram_q2.telegram.tasks.logger")
-    @patch("aiogram.Bot.get_updates", new_callable=AsyncMock)
-    def test_ingest_logs_error_on_non_runtime_exception(self, get_updates, logger):
+    @patch("aiogram.Bot.get_updates", autospec=True)
+    def test_ingest_logs_error_on_unexpected_exception(self, get_updates, logger):
         get_updates.side_effect = ValueError("unexpected error")
 
         telegram_ingest()
@@ -221,7 +225,7 @@ class PipelineTaskBranchTests(TestCase):
         logger.critical.assert_called_once()
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_updates", new_callable=AsyncMock, return_value=[])
+    @patch("aiogram.Bot.get_updates", autospec=True, return_value=[])
     def test_ingest_skips_bot_with_active_webhook(self, get_updates):
         self.bot.webhook_enabled_at = self.now
         self.bot.save(update_fields=["webhook_enabled_at"])
@@ -245,8 +249,8 @@ class WebhookManagementTests(TestCase):
         )
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
-    @patch("aiogram.Bot.set_webhook", new_callable=AsyncMock, return_value=True)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True, return_value=True)
     def test_webhook_auto_registers_when_not_set(
         self,
         mock_set,
@@ -257,11 +261,15 @@ class WebhookManagementTests(TestCase):
         telegram_setup()
 
         self.bot.refresh_from_db()
-        mock_set.assert_awaited_once_with(
-            url="https://example.com/webhook/",
-            secret_token=self.bot.webhook_secret,
-            drop_pending_updates=False,
-            allowed_updates=["message"],
+        mock_set.assert_awaited_once()
+        self.assertEqual(
+            mock_set.await_args.kwargs,
+            {
+                "url": "https://example.com/webhook/",
+                "secret_token": self.bot.webhook_secret,
+                "drop_pending_updates": False,
+                "allowed_updates": ["message"],
+            },
         )
         self.assertIsNotNone(self.bot.webhook_enabled_at)
         self.assertIsNone(self.bot.webhook_disabled_at)
@@ -289,8 +297,8 @@ class WebhookManagementTests(TestCase):
         self.assertIsNotNone(second_bot.webhook_enabled_at)
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
-    @patch("aiogram.Bot.set_webhook", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
     def test_webhook_skips_re_registration_when_healthy(
         self,
         mock_set,
@@ -309,8 +317,8 @@ class WebhookManagementTests(TestCase):
         self.assertIsNone(self.bot.webhook_disabled_at)
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
-    @patch("aiogram.Bot.delete_webhook", new_callable=AsyncMock, return_value=True)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.delete_webhook", autospec=True, return_value=True)
     def test_webhook_falls_back_when_pending_threshold_exceeded(
         self,
         mock_delete,
@@ -322,14 +330,18 @@ class WebhookManagementTests(TestCase):
 
         telegram_setup()
 
-        mock_delete.assert_awaited_once_with(drop_pending_updates=False)
+        mock_delete.assert_awaited_once()
+        self.assertEqual(
+            mock_delete.await_args.kwargs,
+            {"drop_pending_updates": False},
+        )
         self.bot.refresh_from_db()
         self.assertIsNone(self.bot.webhook_enabled_at)
         self.assertIsNotNone(self.bot.webhook_disabled_at)
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
-    @patch("aiogram.Bot.set_webhook", new_callable=AsyncMock, return_value=True)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True, return_value=True)
     def test_webhook_re_registers_on_last_error(
         self,
         mock_set,
@@ -349,9 +361,9 @@ class WebhookManagementTests(TestCase):
         self.assertIsNone(self.bot.webhook_disabled_at)
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
-    @patch("aiogram.Bot.set_webhook", new_callable=AsyncMock)
-    @patch("aiogram.Bot.delete_webhook", new_callable=AsyncMock, return_value=True)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
+    @patch("aiogram.Bot.delete_webhook", autospec=True, return_value=True)
     def test_webhook_falls_back_when_registration_fails(
         self,
         mock_delete,
@@ -363,12 +375,16 @@ class WebhookManagementTests(TestCase):
 
         telegram_setup()
 
-        mock_delete.assert_awaited_once_with(drop_pending_updates=False)
+        mock_delete.assert_awaited_once()
+        self.assertEqual(
+            mock_delete.await_args.kwargs,
+            {"drop_pending_updates": False},
+        )
         self.bot.refresh_from_db()
         self.assertIsNotNone(self.bot.webhook_disabled_at)
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
     def test_webhook_respects_cooldown_after_fallback(
         self,
         mock_info,
@@ -382,8 +398,8 @@ class WebhookManagementTests(TestCase):
         mock_info.assert_not_awaited()
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
-    @patch("aiogram.Bot.set_webhook", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
     def test_webhook_retries_after_cooldown_expires(
         self,
         mock_set,
@@ -405,8 +421,8 @@ class WebhookManagementTests(TestCase):
         self.assertIsNone(self.bot.webhook_disabled_at)
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
-    @patch("aiogram.Bot.set_webhook", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
     def test_webhook_does_not_update_when_already_registered(
         self,
         mock_set,
@@ -426,7 +442,7 @@ class WebhookManagementTests(TestCase):
         self.assertEqual(self.bot.webhook_enabled_at, self.now)
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
     def test_webhook_handles_info_api_error(
         self,
         mock_info,
@@ -440,9 +456,9 @@ class WebhookManagementTests(TestCase):
         self.assertIsNone(self.bot.webhook_disabled_at)
 
     @override_settings(BASE_URL="https://example.com")
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
-    @patch("aiogram.Bot.set_webhook", new_callable=AsyncMock)
-    @patch("aiogram.Bot.delete_webhook", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
+    @patch("aiogram.Bot.delete_webhook", autospec=True)
     def test_webhook_handles_delete_error_during_fallback(
         self,
         mock_delete,
@@ -458,7 +474,7 @@ class WebhookManagementTests(TestCase):
         self.bot.refresh_from_db()
         self.assertIsNotNone(self.bot.webhook_disabled_at)
 
-    @patch("aiogram.Bot.delete_webhook", new_callable=AsyncMock, return_value=True)
+    @patch("aiogram.Bot.delete_webhook", autospec=True, return_value=True)
     def test_setup_cleans_up_webhook_for_disabled_bot(self, delete_webhook):
         self.bot.enabled = False
         self.bot.webhook_enabled_at = self.now
@@ -466,12 +482,16 @@ class WebhookManagementTests(TestCase):
 
         telegram_setup()
 
-        delete_webhook.assert_awaited_once_with(drop_pending_updates=False)
+        delete_webhook.assert_awaited_once()
+        self.assertEqual(
+            delete_webhook.await_args.kwargs,
+            {"drop_pending_updates": False},
+        )
         self.bot.refresh_from_db()
         self.assertIsNone(self.bot.webhook_enabled_at)
 
     @patch("django_telegram_q2.telegram.tasks.logger")
-    @patch("aiogram.Bot.delete_webhook", new_callable=AsyncMock)
+    @patch("aiogram.Bot.delete_webhook", autospec=True)
     def test_setup_logs_warning_when_disabled_bot_cleanup_fails(
         self, delete_webhook, logger
     ):
@@ -513,8 +533,8 @@ class WebhookManagementTests(TestCase):
 
         logger.critical.assert_called_once()
 
-    @patch("aiogram.Bot.get_webhook_info", new_callable=AsyncMock)
-    @patch("aiogram.Bot.set_webhook", new_callable=AsyncMock)
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
     def test_setup_skips_enabled_bots_without_base_url(
         self,
         mock_set,
@@ -534,7 +554,7 @@ class TelegramAckTests(TestCase):
             telegram_api_token=_TOKEN,
         )
 
-    @patch("aiogram.Bot.set_message_reaction", new_callable=AsyncMock)
+    @patch("aiogram.Bot.set_message_reaction", autospec=True)
     def test_ack_sends_reaction(self, mock_reaction):
         job = Job.objects.create(
             bot=self.bot,
@@ -559,7 +579,7 @@ class TelegramAckTests(TestCase):
         mock_logger.warning.assert_called_once()
 
     @patch("django_telegram_q2.telegram.tasks.logger")
-    @patch("aiogram.Bot.set_message_reaction", new_callable=AsyncMock)
+    @patch("aiogram.Bot.set_message_reaction", autospec=True)
     def test_ack_logs_error_on_failure(self, mock_reaction, mock_logger):
         job = Job.objects.create(
             bot=self.bot,
@@ -567,7 +587,10 @@ class TelegramAckTests(TestCase):
             reply_to_message_id=789,
             raw_input="hello",
         )
-        mock_reaction.side_effect = RuntimeError("ack down")
+        mock_reaction.side_effect = TelegramAPIError(
+            SetMessageReaction(chat_id="123", message_id=789),
+            "ack down",
+        )
 
         telegram_ack(job.pk)
 
@@ -583,7 +606,7 @@ class TelegramAckTests(TestCase):
         )
         telegram_ack(job.pk)
 
-    @patch("aiogram.Bot.set_message_reaction", new_callable=AsyncMock)
+    @patch("aiogram.Bot.set_message_reaction", autospec=True)
     def test_ack_skipped_when_no_reply_to_message_id(self, mock_reaction):
         job = Job.objects.create(
             bot=self.bot,
