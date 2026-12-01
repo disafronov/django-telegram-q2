@@ -1,10 +1,10 @@
 from unittest.mock import patch
 
+from aiogram.types import Update
 from django.test import TestCase
 
 from ..intake import accept_telegram_update
 from ..models import Bot, TelegramUpdateReceipt
-from ..updates import TelegramMessage
 
 
 class TelegramUpdateIntakeTests(TestCase):
@@ -13,12 +13,16 @@ class TelegramUpdateIntakeTests(TestCase):
             name="intake-bot",
             telegram_api_token="telegram-token",
         )
-        message = TelegramMessage(
-            update_id=100,
-            chat_id="42",
-            message_id=7,
-            date=1700000000,
-            text="hello",
+        update = Update.model_validate(
+            {
+                "update_id": 100,
+                "message": {
+                    "message_id": 7,
+                    "date": 1700000000,
+                    "chat": {"id": 42, "type": "private"},
+                    "text": "hello",
+                },
+            }
         )
 
         with patch(
@@ -26,6 +30,15 @@ class TelegramUpdateIntakeTests(TestCase):
             side_effect=RuntimeError("intake failed"),
         ):
             with self.assertRaisesRegex(RuntimeError, "intake failed"):
-                accept_telegram_update(bot, message)
+                accept_telegram_update(bot, update)
 
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+
+    def test_ignores_unsupported_update(self):
+        bot = Bot.objects.create(
+            name="intake-bot",
+            telegram_api_token="telegram-token",
+        )
+
+        self.assertFalse(accept_telegram_update(bot, Update(update_id=100)))
         self.assertFalse(TelegramUpdateReceipt.objects.exists())
