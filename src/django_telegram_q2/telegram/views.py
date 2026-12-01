@@ -3,13 +3,14 @@
 import json
 import logging
 
+from aiogram.types import Update
 from django.http import HttpRequest, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from .intake import accept_telegram_update
 from .models import Bot
-from .updates import parse_telegram_update
+from .updates import extract_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -23,13 +24,17 @@ _SECRET_TOKEN_HEADER = (
 def webhook(request: HttpRequest) -> HttpResponse:
     """Receive Telegram update via webhook and enqueue it as a Job."""
     try:
-        body = json.loads(request.body)
+        payload = json.loads(request.body)
     except (ValueError, UnicodeDecodeError):
         logger.warning("Webhook: invalid JSON body")
         return HttpResponse("invalid json", status=400)
 
-    message = parse_telegram_update(body)
-    if message is None:
+    try:
+        update = Update.model_validate(payload)
+    except ValueError:
+        return HttpResponse("ok")
+
+    if extract_prompt(update) is None:
         return HttpResponse("ok")
 
     secret = request.META.get(_SECRET_TOKEN_HEADER)
@@ -43,6 +48,6 @@ def webhook(request: HttpRequest) -> HttpResponse:
         logger.info("Webhook: unverified request")
         return HttpResponse("not found", status=404)
 
-    accept_telegram_update(bot, message)
+    accept_telegram_update(bot, update)
 
     return HttpResponse("ok")

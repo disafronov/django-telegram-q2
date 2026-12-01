@@ -1,99 +1,65 @@
+"""Tests for extracting supported prompt messages from aiogram updates."""
+
+from aiogram.types import Update
 from django.test import SimpleTestCase
 
-from ..updates import TelegramMessage, parse_telegram_update
+from ..updates import extract_prompt
 
 
-class TelegramUpdateParserTests(SimpleTestCase):
-    def test_normalizes_text_message(self):
-        result = parse_telegram_update(
-            {
-                "update_id": 100,
-                "message": {
-                    "chat": {"id": 42},
-                    "message_id": 7,
-                    "date": 1700000000,
-                    "text": "  hello  ",
-                },
-            }
-        )
+def make_update(
+    update_id: int = 1,
+    *,
+    text: str | None = None,
+    message_id: int = 7,
+    chat_id: int = 42,
+    date: int = 1700000000,
+) -> Update:
+    """Build an aiogram Update with a single text-capable message."""
+    message = {
+        "message_id": message_id,
+        "date": date,
+        "chat": {"id": chat_id, "type": "private"},
+    }
+    if text is not None:
+        message["text"] = text
+    return Update.model_validate({"update_id": update_id, "message": message})
 
-        self.assertEqual(
-            result,
-            TelegramMessage(
-                update_id=100,
-                chat_id="42",
-                message_id=7,
-                date=1700000000,
-                text="hello",
-            ),
-        )
 
-    def test_accepts_string_chat_id_and_missing_message_id(self):
-        result = parse_telegram_update(
-            {
-                "update_id": 101,
-                "message": {
-                    "chat": {"id": "chat"},
-                    "date": 1700000000,
-                    "text": "hello",
-                },
-            }
-        )
+class ExtractPromptTests(SimpleTestCase):
+    def test_returns_message_and_stripped_text(self):
+        update = make_update(text="  hello  ")
 
-        self.assertEqual(result.message_id if result else None, None)
-        self.assertEqual(result.chat_id if result else None, "chat")
+        result = extract_prompt(update)
 
-    def test_ignores_unsupported_updates(self):
-        unsupported = (
-            [],
-            {},
-            {"update_id": True},
-            {"update_id": "bad"},
-            {"update_id": 1, "message": None},
-            {"update_id": 1, "message": {}},
-            {"update_id": 1, "message": {"text": 1}},
-            {"update_id": 1, "message": {"text": "  "}},
-            {"update_id": 1, "message": {"text": "/start"}},
-            {"update_id": 1, "message": {"text": "hello"}},
-            {"update_id": 1, "message": {"text": "hello", "chat": None}},
-            {
-                "update_id": 1,
-                "message": {"text": "hello", "chat": {"id": None}},
-            },
-            {
-                "update_id": 1,
-                "message": {"text": "hello", "chat": {"id": True}},
-            },
-            {
-                "update_id": 1,
-                "message": {
-                    "text": "hello",
-                    "chat": {"id": 1},
-                    "message_id": "bad",
-                },
-            },
-            {
-                "update_id": 1,
-                "message": {
-                    "text": "hello",
-                    "chat": {"id": 1},
-                    "message_id": False,
-                },
-            },
-            {
-                "update_id": 1,
-                "message": {"text": "hello", "chat": {"id": 1}},
-            },
-            {
-                "update_id": 1,
-                "message": {
-                    "text": "hello",
-                    "chat": {"id": 1},
-                    "date": False,
-                },
-            },
-        )
+        self.assertIsNotNone(result)
+        assert result is not None
+        message, text = result
+        self.assertEqual(message.message_id, 7)
+        self.assertEqual(message.chat.id, 42)
+        self.assertEqual(text, "hello")
 
-        for update in unsupported:
-            with self.subTest(update=update):
-                self.assertIsNone(parse_telegram_update(update))
+    def test_ignores_update_without_message(self):
+        update = Update(update_id=1)
+
+        self.assertIsNone(extract_prompt(update))
+
+    def test_ignores_message_without_text(self):
+        update = make_update()
+
+        self.assertIsNone(extract_prompt(update))
+
+    def test_ignores_blank_text(self):
+        update = make_update(text="   ")
+
+        self.assertIsNone(extract_prompt(update))
+
+    def test_ignores_command_message(self):
+        update = make_update(text="/start")
+
+        self.assertIsNone(extract_prompt(update))
+
+    def test_ignores_non_message_update(self):
+        edited_message = make_update(text="hello").message
+        update = Update(update_id=1, edited_message=edited_message)
+
+        self.assertIsNone(extract_prompt(update))

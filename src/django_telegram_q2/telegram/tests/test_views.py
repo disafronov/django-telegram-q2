@@ -36,6 +36,23 @@ class WebhookViewTests(TestCase):
             **headers,
         )
 
+    @staticmethod
+    def _message(
+        *,
+        chat_id: int = 1,
+        message_id: int = 10,
+        date: int = 1700000000,
+        text: str | None = None,
+    ) -> dict:
+        message = {
+            "message_id": message_id,
+            "date": date,
+            "chat": {"id": chat_id, "type": "private"},
+        }
+        if text is not None:
+            message["text"] = text
+        return message
+
     def test_requires_post(self):
         response = self.client.get(self._url())
         self.assertEqual(response.status_code, 405)
@@ -46,6 +63,10 @@ class WebhookViewTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_returns_200_on_invalid_update_structure(self):
+        response = self._post({"update_id": 1, "message": {}})
+        self.assertEqual(response.status_code, 200)
+
     def test_skips_update_without_message(self):
         response = self._post({})
         self.assertEqual(response.status_code, 200)
@@ -55,39 +76,27 @@ class WebhookViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
 
     def test_skips_update_without_text(self):
-        response = self._post({"message": {"chat": {"id": 1}}})
+        response = self._post({"message": self._message()})
         self.assertEqual(response.status_code, 200)
 
     def test_skips_command_message(self):
-        response = self._post({"message": {"chat": {"id": 1}, "text": "/start"}})
+        response = self._post({"message": self._message(text="/start")})
         self.assertEqual(response.status_code, 200)
 
     def test_skips_blank_text(self):
-        response = self._post({"message": {"chat": {"id": 1}, "text": "   "}})
+        response = self._post({"message": self._message(text="   ")})
         self.assertEqual(response.status_code, 200)
 
     def test_returns_404_when_secret_missing(self):
         response = self._post(
-            {
-                "message": {
-                    "chat": {"id": 1},
-                    "date": 1700000000,
-                    "text": "hello",
-                }
-            },
+            {"message": self._message(text="hello")},
             secret="",
         )
         self.assertEqual(response.status_code, 404)
 
     def test_returns_404_for_unknown_secret(self):
         response = self._post(
-            {
-                "message": {
-                    "chat": {"id": 1},
-                    "date": 1700000000,
-                    "text": "hello",
-                }
-            },
+            {"message": self._message(text="hello")},
             secret="unknown-secret",
         )
         self.assertEqual(response.status_code, 404)
@@ -96,26 +105,18 @@ class WebhookViewTests(TestCase):
         self.bot.enabled = False
         self.bot.save(update_fields=["enabled"])
 
-        response = self._post(
-            {
-                "message": {
-                    "chat": {"id": 1},
-                    "date": 1700000000,
-                    "text": "hello",
-                }
-            }
-        )
+        response = self._post({"message": self._message(text="hello")})
         self.assertEqual(response.status_code, 404)
 
     def test_creates_intake_buffer_for_valid_message(self):
         response = self._post(
             {
-                "message": {
-                    "chat": {"id": 42},
-                    "message_id": 99,
-                    "date": 1700000000,
-                    "text": "hello world",
-                }
+                "message": self._message(
+                    chat_id=42,
+                    message_id=99,
+                    date=1700000000,
+                    text="hello world",
+                )
             }
         )
         self.assertEqual(response.status_code, 200)
@@ -134,12 +135,12 @@ class WebhookViewTests(TestCase):
     def test_repeated_update_is_accepted_only_once(self):
         update = {
             "update_id": 100,
-            "message": {
-                "chat": {"id": 42},
-                "message_id": 99,
-                "date": 1700000000,
-                "text": "hello world",
-            },
+            "message": self._message(
+                chat_id=42,
+                message_id=99,
+                date=1700000000,
+                text="hello world",
+            ),
         }
 
         first = self._post(update)
@@ -155,22 +156,22 @@ class WebhookViewTests(TestCase):
     def test_merges_consecutive_messages_into_one_buffer(self):
         self._post(
             {
-                "message": {
-                    "chat": {"id": 7},
-                    "message_id": 10,
-                    "date": 1700000000,
-                    "text": "first",
-                }
+                "message": self._message(
+                    chat_id=7,
+                    message_id=10,
+                    date=1700000000,
+                    text="first",
+                )
             }
         )
         self._post(
             {
-                "message": {
-                    "chat": {"id": 7},
-                    "message_id": 11,
-                    "date": 1700000005,
-                    "text": "second",
-                }
+                "message": self._message(
+                    chat_id=7,
+                    message_id=11,
+                    date=1700000005,
+                    text="second",
+                )
             }
         )
 
@@ -186,22 +187,22 @@ class WebhookViewTests(TestCase):
     def test_message_beyond_interval_creates_job(self):
         self._post(
             {
-                "message": {
-                    "chat": {"id": 7},
-                    "message_id": 10,
-                    "date": 1700000000,
-                    "text": "first",
-                }
+                "message": self._message(
+                    chat_id=7,
+                    message_id=10,
+                    date=1700000000,
+                    text="first",
+                )
             }
         )
         self._post(
             {
-                "message": {
-                    "chat": {"id": 7},
-                    "message_id": 11,
-                    "date": 1700000020,
-                    "text": "second",
-                }
+                "message": self._message(
+                    chat_id=7,
+                    message_id=11,
+                    date=1700000020,
+                    text="second",
+                )
             }
         )
 

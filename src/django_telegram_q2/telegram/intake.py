@@ -3,33 +3,40 @@
 import logging
 from datetime import timedelta
 
+from aiogram.types import Update
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django_q.tasks import schedule
 
 from .models import Bot, IntakeBuffer, Job, TelegramUpdateReceipt
-from .updates import TelegramMessage
+from .updates import extract_prompt
 
 logger = logging.getLogger(__name__)
 
 
-def accept_telegram_update(bot: Bot, message: TelegramMessage) -> bool:
+def accept_telegram_update(bot: Bot, update: Update) -> bool:
     """Accept a Telegram update exactly once across webhook and polling intake."""
+    prompt = extract_prompt(update)
+    if prompt is None:
+        return False
+
+    message, text = prompt
+
     with transaction.atomic():
         _, created = TelegramUpdateReceipt.objects.get_or_create(
             bot=bot,
-            update_id=message.update_id,
+            update_id=update.update_id,
         )
         if not created:
             return False
 
         accept_telegram_message(
             bot,
-            message.chat_id,
+            str(message.chat.id),
             message.message_id,
-            message.date,
-            message.text,
+            int(message.date.timestamp()),
+            text,
         )
     return True
 

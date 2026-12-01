@@ -49,7 +49,7 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounce)
 - Python **3.11**, **3.12**, **3.13**, or **3.14**
 - Django **>= 5.2, < 6.0**
 - django-q2 **>= 1.0, < 2.0** (and its broker — Redis/ORM/…)
-- `cryptography` and `httpx` (declared as dependencies)
+- `cryptography` and `aiogram` 3.x (declared as dependencies)
 - **PostgreSQL recommended** for production (the pipeline relies on
   `SELECT … SKIP LOCKED`; SQLite works for local development and tests).
 
@@ -170,6 +170,12 @@ for queue queries.
 **Q2 schedules** created on `post_migrate` and protected from admin drift (any
 edit is reverted, any delete is recreated) via `pre_save`/`post_delete`
 handlers.
+
+Telegram Bot API calls and update deserialization are delegated to
+[aiogram](https://github.com/aiogram/aiogram). Each synchronous Q2 task opens a
+short-lived event loop and a dedicated aiogram `Bot` session, then closes the
+session before returning — no dispatcher, background process, or persistent
+event loop is started.
 
 ## Implementing a worker
 

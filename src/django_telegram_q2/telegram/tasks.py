@@ -3,27 +3,18 @@
 import logging
 from datetime import timedelta
 
+from aiogram import Bot as TelegramBot
+from aiogram.exceptions import TelegramAPIError, TelegramConflictError
+from aiogram.types import BufferedInputFile, ReactionTypeEmoji
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
 from ..common.sanitize import sanitize_error
-from .client import (
-    TelegramAPIError,
-    delete_webhook,
-    detect_document_format,
-    document_format_content_type,
-    document_format_filename,
-    get_updates,
-    get_webhook_info,
-    send_document,
-    send_message,
-    set_message_reaction,
-    set_webhook,
-)
+from .documents import detect_document_format, document_format_filename
 from .intake import _flush_intake, accept_telegram_update
 from .models import Bot, IntakeBuffer, Job
-from .updates import parse_telegram_update
+from .sdk import run_bot
 
 logger = logging.getLogger(__name__)
 
@@ -37,14 +28,17 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
             return False
 
     try:
-        info = get_webhook_info(bot.telegram_api_token)
-    except RuntimeError:
+        info = run_bot(
+            bot.telegram_api_token,
+            lambda telegram_bot: telegram_bot.get_webhook_info(),
+        )
+    except TelegramAPIError:
         return False
 
     expected_url = f"{getattr(settings, 'BASE_URL', '')}/webhook/"
-    current_url = info.get("url", "")
-    pending = info.get("pending_update_count", 0)
-    last_error = info.get("last_error_message")
+    current_url = info.url
+    pending = info.pending_update_count
+    last_error = info.last_error_message
 
     is_healthy = (
         current_url == expected_url
@@ -63,17 +57,21 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
     # Register or fix webhook
     if current_url != expected_url or last_error:
         try:
-            set_webhook(
+            run_bot(
                 bot.telegram_api_token,
-                expected_url,
-                secret_token=bot.webhook_secret,
+                lambda telegram_bot: telegram_bot.set_webhook(
+                    url=expected_url,
+                    secret_token=bot.webhook_secret,
+                    drop_pending_updates=False,
+                    allowed_updates=["message"],
+                ),
             )
             Bot.objects.filter(pk=bot.pk).update(
                 webhook_enabled_at=timezone.now(),
                 webhook_disabled_at=None,
             )
             return True
-        except RuntimeError:
+        except TelegramAPIError:
             logger.warning(
                 "Bot %s: failed to register webhook, falling back to polling",
                 bot.id,
@@ -81,8 +79,13 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
 
     # Fall back to polling
     try:
-        delete_webhook(bot.telegram_api_token)
-    except RuntimeError:
+        run_bot(
+            bot.telegram_api_token,
+            lambda telegram_bot: telegram_bot.delete_webhook(
+                drop_pending_updates=False,
+            ),
+        )
+    except TelegramAPIError:
         pass
     Bot.objects.filter(pk=bot.pk).update(
         webhook_disabled_at=timezone.now(),
@@ -99,14 +102,17 @@ def telegram_ack(job_id: int) -> None:
     if job is None:
         logger.warning("telegram_ack: job %d not found", job_id)
         return
-    if job.reply_to_message_id is None:
+    reply_to_message_id = job.reply_to_message_id
+    if reply_to_message_id is None:
         return
     try:
-        set_message_reaction(
+        run_bot(
             job.bot.telegram_api_token,
-            job.reply_target,
-            job.reply_to_message_id,
-            reaction,
+            lambda telegram_bot: telegram_bot.set_message_reaction(
+                chat_id=job.reply_target,
+                message_id=reply_to_message_id,
+                reaction=[ReactionTypeEmoji(emoji=reaction)],
+            ),
         )
     except Exception as exc:
         logger.error(
@@ -122,8 +128,13 @@ def telegram_setup() -> None:
         # to the admin save flow. The periodic setup cycle handles it naturally.
         for bot in Bot.objects.filter(enabled=False, webhook_enabled_at__isnull=False):
             try:
-                delete_webhook(bot.telegram_api_token)
-            except RuntimeError:
+                run_bot(
+                    bot.telegram_api_token,
+                    lambda telegram_bot: telegram_bot.delete_webhook(
+                        drop_pending_updates=False,
+                    ),
+                )
+            except Exception:
                 logger.warning("Bot %s: failed to delete webhook", bot.id)
                 continue
             Bot.objects.filter(pk=bot.pk).update(webhook_enabled_at=None)
@@ -171,15 +182,21 @@ def telegram_ingest() -> None:
                         continue
                     offset = locked.telegram_update_offset or None
 
-                updates = get_updates(locked.telegram_api_token, offset=offset)
+                updates = run_bot(
+                    locked.telegram_api_token,
+                    lambda telegram_bot: telegram_bot.get_updates(
+                        offset=offset,
+                        timeout=10,
+                    ),
+                )
                 if not updates:
                     continue
 
                 logger.debug("Bot %s: processing %d updates", locked.id, len(updates))
 
                 max_id = locked.telegram_update_offset or 0
-                for u in updates:
-                    max_id = max(max_id, int(u["update_id"]))
+                for update in updates:
+                    max_id = max(max_id, update.update_id)
 
                 if (
                     locked.telegram_update_offset
@@ -205,10 +222,7 @@ def telegram_ingest() -> None:
 
                     ingested = 0
                     for update in updates:
-                        message = parse_telegram_update(update)
-                        if message is None:
-                            continue
-                        if accept_telegram_update(current, message):
+                        if accept_telegram_update(current, update):
                             ingested += 1
 
                     if ingested:
@@ -223,17 +237,16 @@ def telegram_ingest() -> None:
                     current.telegram_update_offset = new_offset
                     current.save(update_fields=["telegram_update_offset", "updated_at"])
 
+            except TelegramConflictError:
+                logger.warning(
+                    "Bot %s: get_updates conflict (409) — likely from "
+                    "concurrent telegram_setup; retrying next cycle",
+                    bot.id,
+                )
             except TelegramAPIError as e:
-                if e.status_code == 409:
-                    logger.warning(
-                        "Bot %s: get_updates conflict (409) — likely from "
-                        "concurrent telegram_setup; retrying next cycle",
-                        bot.id,
-                    )
-                else:
-                    logger.error(
-                        "Bot %s ingest failed: %s", bot.id, e, exc_info=settings.DEBUG
-                    )
+                logger.error(
+                    "Bot %s ingest failed: %s", bot.id, e, exc_info=settings.DEBUG
+                )
             except Exception as e:
                 logger.error(
                     "Bot %s ingest failed: %s", bot.id, e, exc_info=settings.DEBUG
@@ -289,34 +302,48 @@ def telegram_deliver(job_pk: int | None = None) -> None:
         job.save(update_fields=["delivery_started_at", "updated_at"])
 
     try:
+        token = job.bot.telegram_api_token
+        reply_target = job.reply_target
+        reply_to_message_id = job.reply_to_message_id
+
         if job.processing_error:
+            processing_error = job.processing_error
             logger.info(
-                "Delivery: job %d — sending error to chat %s", job.pk, job.reply_target
+                "Delivery: job %d — sending error to chat %s", job.pk, reply_target
             )
-            send_message(
-                job.bot.telegram_api_token,
-                job.reply_target,
-                job.processing_error,
-                reply_to_message_id=job.reply_to_message_id,
-            )
+
+            async def _send_error(telegram_bot: TelegramBot) -> None:
+                await telegram_bot.send_message(
+                    chat_id=reply_target,
+                    text=processing_error,
+                    reply_to_message_id=reply_to_message_id,
+                    allow_sending_without_reply=reply_to_message_id is not None,
+                )
+
+            run_bot(token, _send_error)
         else:
             logger.info(
                 "Delivery: job %d — sending response to chat %s (%d chars)",
                 job.pk,
-                job.reply_target,
+                reply_target,
                 len(job.raw_output or ""),
             )
             raw_output = job.raw_output or ""
             document_format = detect_document_format(raw_output)
-            send_document(
-                job.bot.telegram_api_token,
-                job.reply_target,
-                raw_output,
-                document_format_filename(job.pk, document_format),
-                document_format_content_type(document_format),
-                caption="Response is attached as a text file.",
-                reply_to_message_id=job.reply_to_message_id,
-            )
+
+            async def _send_document(telegram_bot: TelegramBot) -> None:
+                await telegram_bot.send_document(
+                    chat_id=reply_target,
+                    document=BufferedInputFile(
+                        raw_output.encode("utf-8"),
+                        filename=document_format_filename(job.pk, document_format),
+                    ),
+                    caption="Response is attached as a text file.",
+                    reply_to_message_id=reply_to_message_id,
+                    allow_sending_without_reply=reply_to_message_id is not None,
+                )
+
+            run_bot(token, _send_document)
         job.delivery_finished_at = timezone.now()
         logger.info("Delivery: job %d completed", job.pk)
     except Exception as exc:
