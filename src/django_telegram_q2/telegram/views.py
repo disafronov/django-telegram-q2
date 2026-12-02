@@ -48,14 +48,16 @@ def webhook(request: HttpRequest) -> HttpResponse:
         logger.info("Webhook: unverified request")
         return HttpResponse("not found", status=404)
 
-    if not bot.telegram_usernames:
-        # Nothing is ingested before the bot identity is known: commands could
-        # not be matched, and a replaced token must not process events under a
-        # stale identity. A retryable status makes Telegram deliver the update
-        # again after telegram_setup stored the new identity.
-        logger.info("Webhook: bot %d has no Telegram identity yet", bot.pk)
+    # The intake re-reads the Bot row inside its transaction and re-checks the
+    # secret, the enabled flag, and the identity, so the request is authorized
+    # and accepted against one current state instead of this instance.
+    if accept_telegram_update(bot, update, webhook_secret=secret) == "unavailable":
+        # Retryable: Telegram delivers the update again after telegram_setup
+        # stored the current identity, instead of the update being confirmed
+        # and lost.
+        logger.info(
+            "Webhook: bot %d is not ready for update %d", bot.pk, update.update_id
+        )
         return HttpResponse("identity unavailable", status=503)
-
-    accept_telegram_update(bot, update)
 
     return HttpResponse("ok")

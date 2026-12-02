@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 from aiogram.types import CallbackQuery, Message, Update
 from aiogram.utils.serialization import deserialize_telegram_object_to_python
@@ -37,47 +37,101 @@ logger = logging.getLogger(__name__)
 # is rejected so the transport can retry the update.
 BUFFER_CREATE_ATTEMPTS = 3
 
+# Outcome of one intake attempt. ``accepted`` and ``duplicate`` mean the event
+# is handled; ``ignored`` means it is deliberately not for this bot; only
+# ``unavailable`` asks the transport to retry, because the Bot state could not
+# be confirmed at intake time.
+IntakeResult = Literal["accepted", "duplicate", "ignored", "unavailable"]
 
-def accept_telegram_update(bot: Bot, update: Update) -> bool:
+
+def accept_telegram_update(
+    bot: Bot,
+    update: Update,
+    *,
+    webhook_secret: str | None = None,
+) -> IntakeResult:
     """Accept a Telegram event exactly once across webhook and polling intake.
+
+    The Bot row is re-read inside the intake transaction instead of trusting
+    the caller's instance, so the authorization (when a webhook secret is
+    given), the identity gate, the command matching, and the recorded event all
+    observe the same committed state. A stale instance can therefore not accept
+    an event after the token changed or the identity was invalidated. The intake
+    itself still runs per subscriber and never locks the shared Bot row.
 
     Only events that can be attributed to a subscriber are accepted: text
     messages (plain or commands addressed to this bot) and callback queries
-    carrying a chat message. A bot whose identity is not known accepts no
-    events at all, because commands cannot be matched to it and a replaced
-    token must not process events under a stale identity.
+    carrying a chat message.
     """
-    if not bot.telegram_usernames:
-        logger.info(
-            "Bot %s: no Telegram identity yet, refusing update %d",
-            bot.pk,
-            update.update_id,
-        )
-        return False
-
     message = extract_message(update)
     callback_query = extract_callback_query(update)
+    if message is None and callback_query is None:
+        return "ignored"
 
-    accept: Callable[[], object]
-    if message is not None:
-        if command_entity(message) is not None:
-            if not is_command_for_bot(message, bot.telegram_usernames):
-                return False
-            chat_id, user_id, message_id = _subscriber_ids(message)
-            accept = partial(
-                accept_direct_event,
-                bot,
-                update,
-                chat_id=chat_id,
-                user_id=user_id,
-                message_id=message_id,
-                event_ts=int(message.date.timestamp()),
+    with transaction.atomic():
+        current = _current_bot(bot.pk, webhook_secret)
+        if current is None or not current.telegram_usernames:
+            logger.info(
+                "Bot %s: identity is not current, refusing update %d",
+                bot.pk,
+                update.update_id,
             )
-        else:
-            accept = partial(accept_telegram_message, bot, message, update)
-    elif callback_query is not None:
+            return "unavailable"
+
+        accept = _plan_acceptance(current, update, message, callback_query)
+        if accept is None:
+            return "ignored"
+
+        _, created = TelegramUpdateReceipt.objects.get_or_create(
+            bot=current,
+            update_id=update.update_id,
+        )
+        if not created:
+            return "duplicate"
+
+        accept()
+    return "accepted"
+
+
+def _current_bot(bot_pk: int, webhook_secret: str | None) -> Bot | None:
+    """Return the Bot row as it is now, authorized by *webhook_secret* if given.
+
+    A read without a row lock keeps webhook intake parallel for the subscribers
+    of one bot; the caller runs it inside the transaction that records the
+    event, so the decision and the event share one state.
+    """
+    bots = Bot.objects.filter(pk=bot_pk, enabled=True)
+    if webhook_secret is not None:
+        bots = bots.filter(webhook_secret=webhook_secret)
+    return bots.first()
+
+
+def _plan_acceptance(
+    bot: Bot,
+    update: Update,
+    message: Message | None,
+    callback_query: CallbackQuery | None,
+) -> Callable[[], object] | None:
+    """Return the intake action for the event, or ``None`` to ignore it."""
+    if message is not None:
+        if command_entity(message) is None:
+            return partial(accept_telegram_message, bot, message, update)
+        if not is_command_for_bot(message, bot.telegram_usernames):
+            return None
+        chat_id, user_id, message_id = _subscriber_ids(message)
+        return partial(
+            accept_direct_event,
+            bot,
+            update,
+            chat_id=chat_id,
+            user_id=user_id,
+            message_id=message_id,
+            event_ts=int(message.date.timestamp()),
+        )
+
+    if callback_query is not None:
         chat_id, user_id, message_id, event_ts = _callback_ids(callback_query)
-        accept = partial(
+        return partial(
             accept_direct_event,
             bot,
             update,
@@ -86,19 +140,9 @@ def accept_telegram_update(bot: Bot, update: Update) -> bool:
             message_id=message_id,
             event_ts=event_ts,
         )
-    else:
-        return False
 
-    with transaction.atomic():
-        _, created = TelegramUpdateReceipt.objects.get_or_create(
-            bot=bot,
-            update_id=update.update_id,
-        )
-        if not created:
-            return False
-
-        accept()
-    return True
+    # The caller returns "ignored" for an update without a supported event.
+    return None  # pragma: no cover
 
 
 def _subscriber_ids(message: Message) -> tuple[int, int, int]:

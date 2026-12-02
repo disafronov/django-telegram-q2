@@ -349,6 +349,67 @@ class PipelineTaskBranchTests(TestCase):
 
         logger.critical.assert_called_once()
 
+    def assert_updates_were_dropped(self) -> None:
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_update_offset, 0)
+        self.assertFalse(IntakeBuffer.objects.exists())
+        self.assertFalse(Job.objects.exists())
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ingest_drops_updates_when_the_token_changed(self, run_bot):
+        def replace_token(_token, _action):
+            Bot.objects.filter(pk=self.bot.pk).update(telegram_api_token=_OTHER_TOKEN)
+            return [make_update(10)]
+
+        run_bot.side_effect = replace_token
+
+        telegram_ingest()
+
+        self.assertEqual(run_bot.call_args.args[0], _TOKEN)
+        self.assert_updates_were_dropped()
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ingest_drops_updates_when_the_bot_was_disabled(self, run_bot):
+        def disable_bot(_token, _action):
+            Bot.objects.filter(pk=self.bot.pk).update(enabled=False)
+            return [make_update(10)]
+
+        run_bot.side_effect = disable_bot
+
+        telegram_ingest()
+
+        self.assert_updates_were_dropped()
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ingest_drops_updates_when_the_identity_was_invalidated(self, run_bot):
+        def invalidate_identity(_token, _action):
+            Bot.objects.filter(pk=self.bot.pk).update(telegram_usernames=[])
+            return [make_update(10)]
+
+        run_bot.side_effect = invalidate_identity
+
+        telegram_ingest()
+
+        self.assert_updates_were_dropped()
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ingest_keeps_the_offset_when_the_token_changed(self, run_bot):
+        self.bot.telegram_update_offset = 50
+        self.bot.save(update_fields=["telegram_update_offset"])
+
+        def replace_token(_token, _action):
+            Bot.objects.filter(pk=self.bot.pk).update(telegram_api_token=_OTHER_TOKEN)
+            return [make_update(60), make_update(61)]
+
+        run_bot.side_effect = replace_token
+
+        telegram_ingest()
+
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_update_offset, 50)
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+
     @override_settings(BASE_URL="https://example.com")
     @patch("aiogram.Bot.get_updates", autospec=True, return_value=[])
     def test_ingest_skips_bot_with_active_webhook(self, get_updates):
