@@ -65,6 +65,8 @@ class TelegramDeliveryTests(TestCase):
         cls.bot = Bot.objects.create(
             name="delivery-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=111,
+            telegram_usernames=["DeliveryBot"],
         )
 
     def _job(self, methods: list | None = None, **overrides) -> Job:
@@ -300,6 +302,95 @@ class TelegramDeliveryTests(TestCase):
         blocked.refresh_from_db()
         self.assertIsNone(blocked.delivery_started_at)
         self.assertIsNone(blocked.delivery_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_direct_delivery_skips_a_bot_without_confirmed_credentials(self, run_bot):
+        job = self._job([SendMessage(chat_id=123, text="blocked")])
+        cases = [(None, ["DeliveryBot"]), (111, [])]
+        for telegram_bot_id, usernames in cases:
+            with self.subTest(telegram_bot_id=telegram_bot_id, usernames=usernames):
+                Bot.objects.filter(pk=self.bot.pk).update(
+                    telegram_bot_id=telegram_bot_id,
+                    telegram_usernames=usernames,
+                )
+
+                telegram_deliver(job_pk=job.pk)
+
+                job.refresh_from_db()
+                self.assertIsNone(job.delivery_started_at)
+                self.assertIsNone(job.delivery_finished_at)
+        run_bot.assert_not_called()
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_direct_delivery_resumes_after_the_identity_is_confirmed(self, run_bot):
+        job = self._job([SendMessage(chat_id=123, text="welcome")])
+        Bot.objects.filter(pk=self.bot.pk).update(
+            telegram_bot_id=None,
+            telegram_usernames=["DeliveryBot"],
+        )
+
+        telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNone(job.delivery_started_at)
+
+        Bot.objects.filter(pk=self.bot.pk).update(telegram_bot_id=111)
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.delivery_finished_at)
+        self.assertEqual(len(fake_bot.methods), 1)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_poll_skips_jobs_of_a_bot_without_an_identity(self, run_bot):
+        unbound_bot = Bot.objects.create(
+            name="unbound-bot",
+            telegram_api_token=_TOKEN,
+            telegram_usernames=["UnboundBot"],
+        )
+        blocked = self._job(
+            [SendMessage(chat_id=123, text="blocked")],
+            bot=unbound_bot,
+        )
+        allowed = self._job([SendMessage(chat_id=123, text="allowed")])
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver()
+
+        self.assertEqual(len(fake_bot.methods), 1)
+        allowed.refresh_from_db()
+        self.assertIsNotNone(allowed.delivery_finished_at)
+        blocked.refresh_from_db()
+        self.assertIsNone(blocked.delivery_started_at)
+        self.assertIsNone(blocked.delivery_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_poll_resumes_after_the_identity_is_confirmed(self, run_bot):
+        unbound_bot = Bot.objects.create(
+            name="unbound-bot",
+            telegram_api_token=_TOKEN,
+            telegram_usernames=["UnboundBot"],
+        )
+        job = self._job([SendMessage(chat_id=123, text="welcome")], bot=unbound_bot)
+
+        telegram_deliver()
+
+        job.refresh_from_db()
+        self.assertIsNone(job.delivery_finished_at)
+
+        Bot.objects.filter(pk=unbound_bot.pk).update(telegram_bot_id=111)
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver()
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.delivery_finished_at)
+        self.assertEqual(len(fake_bot.methods), 1)
 
     def test_deliver_poll_returns_when_no_jobs(self):
         with patch("django_telegram_q2.telegram.tasks.run_bot") as run_bot:

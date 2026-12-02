@@ -107,7 +107,12 @@ def fake_run_bot(bot: RecordingBot):
 class AckTestCase(TestCase):
     @classmethod
     def setUpTestData(cls):
-        cls.bot = Bot.objects.create(name="ack-test-bot", telegram_api_token=_TOKEN)
+        cls.bot = Bot.objects.create(
+            name="ack-test-bot",
+            telegram_api_token=_TOKEN,
+            telegram_bot_id=111,
+            telegram_usernames=["AckBot"],
+        )
 
     def job(self, *, ack: bool = True, **overrides) -> Job:
         """Create a Job, acknowledged unless asked otherwise."""
@@ -220,6 +225,45 @@ class AckTaskTests(AckTestCase):
             method.reaction,
             [ReactionTypeEmoji(emoji=settings.TELEGRAM_ACK_REACTION)],
         )
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_skips_a_bot_without_confirmed_credentials(self, run_bot):
+        cases = [(None, ["AckBot"]), (111, [])]
+        for telegram_bot_id, usernames in cases:
+            with self.subTest(telegram_bot_id=telegram_bot_id, usernames=usernames):
+                self.bot.telegram_bot_id = telegram_bot_id
+                self.bot.telegram_usernames = usernames
+                self.bot.save()
+                job = self.job(ack=False)
+
+                telegram_ack(job.pk)
+
+                job.refresh_from_db()
+                self.assertIsNone(job.ack_finished_at)
+        run_bot.assert_not_called()
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ack_resumes_after_the_identity_is_confirmed(self, run_bot):
+        self.bot.telegram_bot_id = None
+        self.bot.telegram_usernames = ["AckBot"]
+        self.bot.save()
+        job = self.job(ack=False)
+
+        telegram_ack(job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNone(job.ack_finished_at)
+
+        self.bot.telegram_bot_id = 111
+        self.bot.save()
+        recorder = RecordingBot()
+        run_bot.side_effect = fake_run_bot(recorder)
+
+        telegram_ack(job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+        self.assertEqual(len(recorder.methods), 1)
 
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_completion_time_is_taken_after_the_api_call(self, run_bot):

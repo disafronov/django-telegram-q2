@@ -117,10 +117,14 @@ class FifoTestCase(TestCase):
         cls.bot = Bot.objects.create(
             name="fifo-bot",
             telegram_api_token="123456:ABC-DEF1234abcdef",
+            telegram_bot_id=111,
+            telegram_usernames=["FifoBot"],
         )
         cls.other_bot = Bot.objects.create(
             name="fifo-other-bot",
             telegram_api_token="654321:ZYX-WVU9876fedcba",
+            telegram_bot_id=222,
+            telegram_usernames=["FifoOtherBot"],
         )
 
     def job(
