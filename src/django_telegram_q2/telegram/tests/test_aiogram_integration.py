@@ -244,6 +244,11 @@ class FakeTelegramTransport:
         """Install the fake transport for the duration of the context."""
 
         async def create_session(session_self: Any) -> FakeClientSession:
+            # Mirror the real AiohttpSession: an open client session is reused
+            # for every request instead of being recreated.
+            existing = getattr(session_self, "_session", None)
+            if existing is not None and not existing.closed:
+                return existing
             # A plain function is required: it is a descriptor, so accessing
             # the patched class attribute binds the AiohttpSession instance.
             return self._attach_session(session_self)
@@ -456,7 +461,8 @@ class DeliveryIntegrationTests(TestCase):
         )
         self.assertEqual(transport.requests[0].field("text"), "first ✅")
         self.assertEqual(transport.requests[1].field("text"), "second")
-        self.assertTrue(all(session.closed for session in transport.sessions))
+        self.assertEqual(len(transport.sessions), 1)
+        self.assertTrue(transport.sessions[0].closed)
 
         job.refresh_from_db()
         self.assertEqual(job.delivery_cursor, 2)
@@ -505,6 +511,8 @@ class DeliveryIntegrationTests(TestCase):
         self.assertEqual(job.delivery_cursor, 0)
         self.assertIn("api down", job.delivery_error)
         self.assertIsNotNone(job.delivery_finished_at)
+        self.assertEqual(len(transport.sessions), 1)
+        self.assertTrue(transport.sessions[0].closed)
 
     def test_buffered_attachment_is_restored_and_uploaded(self):
         transport = FakeTelegramTransport()
