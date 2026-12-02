@@ -381,31 +381,6 @@ class StoreResultDatabaseTests(AttachmentTestCase):
             ["sendMessage"],
         )
 
-    def test_materialize_error_delivery_persists_the_sequence(self):
-        job = Job.objects.create(
-            user_id=1,
-            bot=self.bot,
-            chat_id=123,
-            message_id=456,
-            raw_input=[],
-            processing_started_at=timezone.now(),
-            processing_finished_at=timezone.now(),
-            processing_error="legacy failure",
-            ack_finished_at=timezone.now(),
-        )
-
-        outputs.materialize_error_delivery(job)
-
-        job.refresh_from_db()
-        self.assertEqual(
-            [payload["method"] for payload in job.raw_output],
-            ["setMessageReaction", "sendMessage"],
-        )
-        self.assertEqual(job.raw_output[1]["text"], "legacy failure")
-        self.assertEqual(job.delivery_cursor, 0)
-        self.assertEqual(job.delivery_attempt_count, 0)
-        self.assertIsNone(job.delivery_next_retry_at)
-
     def test_store_error_clears_result_and_attachment(self):
         JobAttachment.objects.create(
             job=self.job,

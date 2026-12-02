@@ -351,32 +351,6 @@ def store_error(job: Job, error: str) -> None:
         )
 
 
-def materialize_error_delivery(job: Job) -> None:
-    """Persist the error delivery sequence of a Job that has none.
-
-    Rows written by an earlier 2.0 build (or by external code) can carry
-    ``processing_error`` with a NULL ``raw_output``. The delivery claim calls
-    this before the first operation runs, so the error message is delivered
-    through the same persistent sequence instead of being silently skipped.
-    """
-    serialized, _files = serialize_methods(
-        error_delivery_methods(job, job.processing_error or "")
-    )
-    job.raw_output = serialized
-    job.delivery_cursor = 0
-    job.delivery_attempt_count = 0
-    job.delivery_next_retry_at = None
-    job.save(
-        update_fields=[
-            "raw_output",
-            "delivery_cursor",
-            "delivery_attempt_count",
-            "delivery_next_retry_at",
-            "updated_at",
-        ]
-    )
-
-
 class _AttachmentLoader:
     """Load attachments on demand and never fetch already-delivered ones."""
 
