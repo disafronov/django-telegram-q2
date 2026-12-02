@@ -68,9 +68,9 @@ class SignalOrchestrationTests(TestCase):
         "django_telegram_q2.telegram.signals.transaction.on_commit",
         side_effect=lambda fn: fn(),
     )
-    @patch("django_telegram_q2.telegram.signals.async_task")
+    @patch("django_telegram_q2.telegram.signals.enqueue_delivery")
     def test_processing_finished_schedules_delivery(
-        self, mock_async_task, mock_on_commit
+        self, mock_enqueue_delivery, mock_on_commit
     ):
         job = Job.objects.create(
             user_id=1,
@@ -78,7 +78,7 @@ class SignalOrchestrationTests(TestCase):
             chat_id=123,
             raw_input=[],
         )
-        mock_async_task.reset_mock()
+        mock_enqueue_delivery.reset_mock()
 
         job.raw_output = []
         job.processing_started_at = job.created_at
@@ -91,25 +91,25 @@ class SignalOrchestrationTests(TestCase):
             ]
         )
 
-        mock_async_task.assert_called_once_with(
-            "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
-        )
+        mock_enqueue_delivery.assert_called_once_with(job.pk)
 
     @patch(
         "django_telegram_q2.telegram.signals.transaction.on_commit",
         side_effect=lambda fn: fn(),
     )
-    @patch("django_telegram_q2.telegram.signals.async_task")
-    def test_other_update_does_not_schedule(self, mock_async_task, mock_on_commit):
+    @patch("django_telegram_q2.telegram.signals.enqueue_delivery")
+    def test_other_update_does_not_schedule(
+        self, mock_enqueue_delivery, mock_on_commit
+    ):
         job = Job.objects.create(
             user_id=1,
             bot=self.bot,
             chat_id=123,
             raw_input=[],
         )
-        mock_async_task.reset_mock()
+        mock_enqueue_delivery.reset_mock()
 
         job.chat_id = "456"
         job.save(update_fields=["chat_id"])
 
-        mock_async_task.assert_not_called()
+        mock_enqueue_delivery.assert_not_called()

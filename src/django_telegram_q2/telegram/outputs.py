@@ -6,7 +6,7 @@ import logging
 from typing import Any, get_args
 
 import aiogram.methods as methods_module
-from aiogram.methods import SendMessage, SetMessageReaction
+from aiogram.methods import SendMessage
 from aiogram.methods.base import TelegramMethod
 from aiogram.types import BufferedInputFile, InputFile
 from aiogram.utils.serialization import deserialize_telegram_object
@@ -24,7 +24,6 @@ from .attachments import (
 )
 from .models import Job, JobAttachment
 from .storage import get_attachment_storage, get_attachment_storage_alias
-from .updates import stored_callback_query
 
 logger = logging.getLogger(__name__)
 
@@ -93,75 +92,6 @@ def serialize_methods(
     return serialized, files
 
 
-def targets_source_message(job: Job, method: TelegramMethod[Any]) -> bool:
-    """Return whether *method* changes the reaction of the Job's message.
-
-    Only a reaction on the exact ``(chat_id, message_id)`` pair the Job was
-    created from belongs to the service reaction lifecycle. Reactions on any
-    other message are application output and never count as a replacement.
-    """
-    return (
-        isinstance(method, SetMessageReaction)
-        and method.message_id == job.message_id
-        and method.chat_id == job.chat_id
-    )
-
-
-def _ack_cleanup_method(job: Job) -> SetMessageReaction | None:
-    """Return the operation that removes the service ACK reaction, if any.
-
-    A reaction can only exist when this Job's ACK attempt actually set one: the
-    attempt stored that reaction in ``Job.ack_reaction`` as a snapshot of the
-    Bot setting, so a later settings change cannot make delivery remove a
-    reaction the package never set or leave one behind. The attempt must have
-    finished and the Job must have a source message. A Job created from a
-    callback query got ``answerCallbackQuery`` instead, so it never has a
-    service reaction to remove. The returned operation is a normal delivery
-    operation: the delivery policy, not this helper, decides what happens when
-    Telegram rejects it.
-    """
-    if (
-        not job.ack_reaction
-        or job.ack_finished_at is None
-        or job.message_id is None
-        or stored_callback_query(job.raw_input) is not None
-    ):
-        return None
-    return SetMessageReaction(
-        chat_id=job.chat_id,
-        message_id=job.message_id,
-        reaction=[],
-    )
-
-
-def _with_ack_cleanup(
-    job: Job,
-    methods: list[TelegramMethod[Any]],
-) -> list[TelegramMethod[Any]]:
-    """Append the removal of the service ACK reaction when the app keeps none.
-
-    The removal becomes a regular delivery operation, so it is serialized into
-    ``raw_output`` together with the application operations. It therefore
-    shares their cursor, automatic retry schedule, FIFO position, and terminal
-    failure semantics: there is no separate cleanup step that could be lost
-    between a finished delivery and the removal itself.
-
-    An application that reacts to the source message owns that reaction: a set
-    keeps it as is, and an explicit removal already clears the service
-    reaction. Only when the application returns no reaction operation for the
-    source message (including an empty operation list) is the cleanup added.
-    A disabled ACK never added a service reaction, so there is nothing to
-    remove, and a callback query Job was acknowledged through
-    ``answerCallbackQuery`` instead of a reaction.
-    """
-    cleanup = _ack_cleanup_method(job)
-    if cleanup is None:
-        return methods
-    if any(targets_source_message(job, method) for method in methods):
-        return methods
-    return [*methods, cleanup]
-
-
 def error_delivery_methods(
     job: Job,
     error: str,
@@ -169,28 +99,24 @@ def error_delivery_methods(
     """Return the native operations that deliver a processing error.
 
     A failed Job has no application output, but its delivery is a normal
-    persistent operation sequence: the optional service reaction removal comes
-    first and the error message follows. Both are serialized into
-    ``raw_output``, so each one has its own cursor position and retry budget,
-    a confirmed removal is never repeated, and the error message cannot be sent
-    before the reaction is gone.
+    persistent operation sequence: the error message is serialized into
+    ``raw_output`` and shares the cursor and retry rules with a successful
+    result. ``processing_error`` keeps the sanitized failure as information; it
+    is not the delivery trigger itself.
 
-    ``processing_error`` keeps the sanitized processing failure as information;
-    it is no longer the delivery trigger itself.
+    The service reaction is not part of this sequence. It is removed by the
+    separate ACK cleanup attempt, which runs after processing and before any
+    delivery, so a cleanup failure can never prevent the error message from
+    reaching the user.
     """
-    methods: list[TelegramMethod[Any]] = []
-    cleanup = _ack_cleanup_method(job)
-    if cleanup is not None:
-        methods.append(cleanup)
-    methods.append(
+    return [
         SendMessage(
             chat_id=job.chat_id,
             text=error,
             reply_to_message_id=job.message_id,
             allow_sending_without_reply=job.message_id is not None,
         )
-    )
-    return methods
+    ]
 
 
 def _persist_result(job: Job, serialized: list[dict[str, Any]]) -> None:
@@ -301,14 +227,14 @@ def store_result(
     job: Job,
     methods: list[TelegramMethod[Any]],
 ) -> None:
-    """Serialize and persist methods plus attachments before delivery.
+    """Serialize and persist the application methods plus attachments.
 
-    The service ACK reaction cleanup is appended to the persisted operation
-    list when the application does not own the source message reaction, so the
-    reaction lifecycle is durable and retried like any other operation.
+    Only the operations returned by the application are stored. The service
+    ACK reaction lifecycle is a separate cleanup attempt and never modifies or
+    reorders application output, including an explicit ``SetMessageReaction``.
     """
     backend = get_attachment_backend()
-    serialized, files = serialize_methods(_with_ack_cleanup(job, methods))
+    serialized, files = serialize_methods(methods)
 
     if backend == ATTACHMENT_BACKEND_DATABASE:
         _store_database(job, serialized, files)
@@ -322,11 +248,11 @@ def store_error(job: Job, error: str) -> None:
     """Replace any previous output with a processing-error delivery sequence.
 
     ``processing_error`` keeps the sanitized failure as information.
-    ``raw_output`` now holds the operations that deliver it through the normal
-    persistent sequence: the optional service reaction removal followed by the
-    error message. Delivery therefore uses the same cursor, per-operation retry
-    budget, and terminal-failure rules as a successful result, and a confirmed
-    removal is never repeated.
+    ``raw_output`` holds only the error message, delivered through the normal
+    persistent sequence. The service reaction is removed by the separate
+    cleanup attempt before delivery, so delivery uses the same cursor,
+    per-operation retry budget, and terminal-failure rules as a successful
+    result without carrying any service operation.
     """
     sanitized = sanitize_error(error)
     serialized, _files = serialize_methods(error_delivery_methods(job, sanitized))

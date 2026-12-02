@@ -150,6 +150,7 @@ class FifoTestCase(TestCase):
         if methods is not None:
             values.update(
                 raw_output=[method_payload(method) for method in methods],
+                ack_cleanup_finished_at=self.now,
                 processing_started_at=self.now,
                 processing_finished_at=self.now,
             )
@@ -268,6 +269,7 @@ class DeliveryFifoTests(FifoTestCase):
         Job.objects.filter(pk=first.pk).update(
             processing_started_at=self.now,
             processing_finished_at=self.now,
+            ack_cleanup_finished_at=self.now,
             raw_output=[],
         )
         # The first Job still owns the delivery stage, so the second waits.
@@ -432,12 +434,12 @@ class SubscriberIndependenceTests(FifoTestCase):
 
 
 class AdvancementTests(FifoTestCase):
-    @patch("django_telegram_q2.telegram.signals.async_task")
+    @patch("django_telegram_q2.telegram.signals.enqueue_delivery")
     @patch("django_telegram_q2.telegram.tasks.async_task")
     def test_processing_completion_enqueues_the_next_job(
         self,
         tasks_async_task,
-        signals_async_task,
+        signals_enqueue_delivery,
     ):
         first = self.job(update_id=10)
         second = self.job(update_id=11)
@@ -448,13 +450,14 @@ class AdvancementTests(FifoTestCase):
 
         self.assertEqual(seen, [10])
         tasks_async_task.assert_any_call(settings.Q2_PROCESSING_FUNC, second.pk)
+        signals_enqueue_delivery.assert_called_once_with(first.pk)
 
-    @patch("django_telegram_q2.telegram.signals.async_task")
+    @patch("django_telegram_q2.telegram.signals.enqueue_delivery")
     @patch("django_telegram_q2.telegram.tasks.async_task")
     def test_processing_error_still_enqueues_the_next_job(
         self,
         tasks_async_task,
-        signals_async_task,
+        signals_enqueue_delivery,
     ):
         first = self.job(update_id=10)
         second = self.job(update_id=11)
@@ -465,6 +468,7 @@ class AdvancementTests(FifoTestCase):
                 RecordingWorker(seen, fail=True).run(job_pk=first.pk)
 
         tasks_async_task.assert_any_call(settings.Q2_PROCESSING_FUNC, second.pk)
+        signals_enqueue_delivery.assert_called_once_with(first.pk)
 
     @patch("django_telegram_q2.telegram.tasks.async_task")
     def test_delivery_completion_enqueues_the_next_job(self, tasks_async_task):
@@ -610,8 +614,8 @@ class AdminFifoTests(FifoTestCase):
         RecordingWorker(seen).run(job_pk=later.pk)
         self.assertEqual(seen, [10, 11])
 
-    @patch("django_telegram_q2.telegram.admin.async_task")
-    def test_retry_delivery_cannot_bypass_fifo(self, admin_async_task):
+    @patch("django_telegram_q2.telegram.admin.enqueue_delivery")
+    def test_retry_delivery_cannot_bypass_fifo(self, admin_enqueue_delivery):
         earlier = self.job(
             update_id=10,
             methods=[SendMessage(chat_id=1, text="earlier")],
@@ -625,7 +629,7 @@ class AdminFifoTests(FifoTestCase):
         )
 
         self.admin.retry_delivery_jobs(self.request, Job.objects.filter(pk=later.pk))
-        admin_async_task.assert_called_once_with(DELIVERY_TASK_FUNC, later.pk)
+        admin_enqueue_delivery.assert_called_once_with(later.pk)
 
         bot = RecordingBot()
         self.deliver(later, bot)
@@ -634,10 +638,10 @@ class AdminFifoTests(FifoTestCase):
         self.deliver(earlier, bot)
         self.assertEqual([method.text for method in bot.methods], ["earlier"])
 
-    @patch("django_telegram_q2.telegram.admin.async_task")
+    @patch("django_telegram_q2.telegram.admin.enqueue_delivery")
     def test_retry_of_a_historical_job_keeps_later_finished_jobs_untouched(
         self,
-        admin_async_task,
+        admin_enqueue_delivery,
     ):
         historical = self.job(
             update_id=10,

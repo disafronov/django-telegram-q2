@@ -131,14 +131,33 @@ class JobQuerySet(models.QuerySet["Job"]):
         """
         return self.processing_queue_head().filter(ack_finished_at__isnull=True)
 
+    def awaiting_ack_cleanup(self) -> "JobQuerySet":
+        """Jobs at their subscriber's delivery head whose cleanup never ran.
+
+        Used by the periodic delivery poll to re-plan a lost
+        ``ACK cleanup -> Delivery`` chain. Only the delivery head is returned:
+        it is the next Job that can be delivered, so a lost cleanup of a later
+        Job is recovered when it reaches the head, and the poll does not
+        enqueue one duplicate chain per pending Job on every cycle.
+        """
+        return self.filter(
+            processing_finished_at__isnull=False,
+            ack_cleanup_finished_at__isnull=True,
+            delivery_started_at__isnull=True,
+        ).filter(~_earlier_job_exists(Q(delivery_finished_at__isnull=True)))
+
     def ready_for_delivery(self, at: datetime | None = None) -> "JobQuerySet":
         """Jobs with processing output ready to be sent to the user.
 
-        A Job is ready only when every earlier Job of the same subscriber has
-        finished delivery and no other Job of that subscriber holds an active
-        delivery claim. A Job whose next delivery attempt is scheduled in the
-        future is not ready, so scheduled retries, poll-driven delivery, and
-        stale recovery all observe the same availability rule.
+        A Job is ready only when its ACK cleanup attempt is finished, every
+        earlier Job of the same subscriber has finished delivery, and no other
+        Job of that subscriber holds an active delivery claim. The cleanup
+        condition is persistent: delivery never starts before the service
+        reaction was removed, whatever order Q2 runs the chain in.
+
+        A Job whose next delivery attempt is scheduled in the future is not
+        ready, so scheduled retries, poll-driven delivery, and stale recovery
+        all observe the same availability rule.
 
         A terminal delivery failure marks the delivery stage finished and
         therefore does not block later Jobs. A temporary failure keeps the
@@ -148,6 +167,7 @@ class JobQuerySet(models.QuerySet["Job"]):
         return (
             self.filter(
                 processing_finished_at__isnull=False,
+                ack_cleanup_finished_at__isnull=False,
                 delivery_started_at__isnull=True,
                 delivery_finished_at__isnull=True,
             )
@@ -314,8 +334,9 @@ class Job(models.Model):
     # JSON list of serialized aiogram TelegramMethod payloads that still have
     # to be delivered, in order. NULL only while processing has not finished;
     # a finished Job always stores a list, possibly empty. A processing error
-    # persists the optional service reaction removal followed by the error
-    # message, so delivery is one cursor-tracked sequence in both cases.
+    # persists the error message, so delivery is one cursor-tracked sequence in
+    # both cases. The service reaction removal is not part of this list: it is
+    # a separate cleanup attempt that runs before delivery.
     raw_output = models.JSONField(null=True, blank=True)
     delivery_cursor = models.PositiveIntegerField(default=0)
     # Failed delivery attempts for the operation at delivery_cursor, including
@@ -338,9 +359,14 @@ class Job(models.Model):
     ack_finished_at = models.DateTimeField(null=True, blank=True)
     # The reaction this Job's ACK attempt actually set, or empty when none was
     # set. It snapshots the Bot setting at ACK time, so changing or clearing
-    # the Bot reaction later cannot make delivery remove a reaction the package
+    # the Bot reaction later cannot make cleanup remove a reaction the package
     # never set, nor skip the removal of one it did set.
     ack_reaction = models.CharField(max_length=64, blank=True, default="")
+    # Completion of the ACK cleanup attempt, whatever its outcome: the removal
+    # was sent, Telegram returned an error, ACK had set no reaction, or the Job
+    # has no message to clean. Delivery requires a finished cleanup attempt;
+    # the attempt itself is auxiliary and never gates the business result.
+    ack_cleanup_finished_at = models.DateTimeField(null=True, blank=True)
     processing_started_at = models.DateTimeField(null=True, blank=True)
     processing_finished_at = models.DateTimeField(null=True, blank=True)
     delivery_started_at = models.DateTimeField(null=True, blank=True)
@@ -406,8 +432,21 @@ class Job(models.Model):
                 name="tg_job_ready_delivery_idx",
                 condition=models.Q(
                     processing_finished_at__isnull=False,
+                    ack_cleanup_finished_at__isnull=False,
                     delivery_started_at__isnull=True,
                     delivery_finished_at__isnull=True,
+                ),
+            ),
+            # The delivery poll recovers a lost cleanup chain for the delivery
+            # head of each subscriber. The FIFO condition uses the delivery
+            # index below; this one limits the outer scan to pending cleanups.
+            models.Index(
+                fields=["bot", "chat_id", "user_id", "created_at", "id"],
+                name="tg_job_awaiting_cleanup_idx",
+                condition=models.Q(
+                    processing_finished_at__isnull=False,
+                    ack_cleanup_finished_at__isnull=True,
+                    delivery_started_at__isnull=True,
                 ),
             ),
             # Per-subscriber FIFO checks look for earlier unfinished Jobs of
@@ -468,6 +507,28 @@ class Job(models.Model):
                     | models.Q(delivery_started_at__isnull=False)
                 ),
                 name="tg_job_delivery_finished_requires_started",
+            ),
+            # Cleanup is an attempt after processing, never before it. The
+            # stage can finish without a Telegram call (disabled ACK, no
+            # message, no service reaction) but never without a finished
+            # processing stage.
+            models.CheckConstraint(
+                condition=(
+                    models.Q(ack_cleanup_finished_at__isnull=True)
+                    | models.Q(processing_finished_at__isnull=False)
+                ),
+                name="tg_job_ack_cleanup_requires_processing_finished",
+            ),
+            # Delivery must never start before the cleanup attempt finished.
+            # This is the persistent guarantee behind the readiness predicate:
+            # a reordered, duplicated, or late Q2 task cannot claim delivery
+            # while the service reaction is still pending removal.
+            models.CheckConstraint(
+                condition=(
+                    models.Q(delivery_started_at__isnull=True)
+                    | models.Q(ack_cleanup_finished_at__isnull=False)
+                ),
+                name="tg_job_delivery_started_requires_ack_cleanup",
             ),
         ]
 
