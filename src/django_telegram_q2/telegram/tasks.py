@@ -132,18 +132,21 @@ def _webhook_receives_allowed_updates(info: WebhookInfo) -> bool:
     return set(ALLOWED_UPDATES).issubset(info.allowed_updates)
 
 
-def fetch_bot_usernames(bot: Bot) -> list[str]:
-    """Return the bot's Telegram usernames as reported by ``getMe``.
+def fetch_bot_identity(bot: Bot) -> tuple[int, list[str]]:
+    """Return the native Telegram bot id and usernames reported by ``getMe``.
 
-    ``Bot.usernames()`` asks ``getMe`` for the main username and the active
-    usernames of the bot, keeps the original spelling, and removes duplicates
-    case-insensitively. Nothing is invented when Telegram reports no username.
+    ``Bot.me()`` is cached per aiogram instance, so the one getMe call behind it
+    also supplies the usernames: ``Bot.usernames()`` asks the same cached
+    result for the main username and the active usernames, keeps the original
+    spelling, and removes duplicates case-insensitively. Nothing is invented
+    when Telegram reports no username.
     """
-    usernames: tuple[str, ...] = run_bot(
-        bot.telegram_api_token,
-        lambda telegram_bot: telegram_bot.usernames(),
-    )
-    return list(usernames)
+
+    async def _read(telegram_bot: TelegramBot) -> tuple[int, list[str]]:
+        info = await telegram_bot.me()
+        return info.id, list(await telegram_bot.usernames())
+
+    return run_bot(bot.telegram_api_token, _read)
 
 
 def _update_bot_state(bot: Bot, token: str, **fields: Any) -> bool:
@@ -164,30 +167,82 @@ def _update_bot_state(bot: Bot, token: str, **fields: Any) -> bool:
     )
 
 
+def credentials_usable(bot: Bot) -> bool:
+    """Return whether the current token may be used for Telegram calls.
+
+    Before the first successful ``getMe`` the record has no identity yet, so
+    the token is simply the configured one. Once the record is bound to a
+    Telegram bot, only a token confirmed for that same bot may be used: a token
+    change clears the confirmed usernames, and until the new token is confirmed
+    it could belong to another Telegram bot. Intake, ACK, and delivery must not
+    act with such a token.
+    """
+    return bot.telegram_bot_id is None or bot.credentials_confirmed
+
+
 def refresh_bot_identity(bot: Bot) -> bool:
-    """Fetch and store the bot's usernames; return whether they are known.
+    """Confirm the current token against the bot's stored identity.
 
-    A failed ``getMe`` keeps the previously stored identity, so a temporary API
-    error never disables intake for an already identified bot. A bot without a
-    verified identity accepts no events at all.
+    Returns whether the credentials are confirmed afterwards. The first
+    successful ``getMe`` binds the record to that Telegram bot. A later token
+    is accepted only if ``getMe`` reports the same bot id: the token of another
+    Telegram bot is refused, no identity is overwritten, and the stored
+    usernames are cleared so intake and Telegram calls stay blocked until the
+    correct token is restored.
 
-    The fetched identity is stored only if the token that produced it is still
-    current: a token change during ``getMe`` invalidates the old identity, and
-    the old usernames must not become the identity of the new token.
+    A failed ``getMe`` keeps the previously confirmed identity, so a temporary
+    API error never disables an already identified bot. The write is decided
+    under a short row lock after the network call, never during it, so a token
+    change that commits while ``getMe`` is in flight cannot be overwritten by
+    the old result.
     """
     token = bot.telegram_api_token
     try:
-        usernames = fetch_bot_usernames(bot)
+        telegram_bot_id, usernames = fetch_bot_identity(bot)
     except Exception as exc:
         logger.warning("Bot %s: getMe failed: %s", bot.id, exc, exc_info=settings.DEBUG)
-        return bool(bot.telegram_usernames)
+        return bot.credentials_confirmed
 
-    if not _update_bot_state(bot, token, telegram_usernames=usernames):
-        logger.info(
-            "Bot %s: token changed during getMe, discarding the old identity",
-            bot.id,
+    with transaction.atomic():
+        current = (
+            Bot.objects.select_for_update()
+            .filter(pk=bot.pk)
+            .values("telegram_api_token", "telegram_bot_id")
+            .first()
         )
-        return False
+        if current is None:
+            return False
+        if current["telegram_api_token"] != token:
+            logger.info(
+                "Bot %s: token changed during getMe, discarding the old identity",
+                bot.id,
+            )
+            return False
+
+        stored_id = current["telegram_bot_id"]
+        if stored_id is not None and stored_id != telegram_bot_id:
+            logger.error(
+                "Bot %s: getMe reported Telegram bot id %s, but this record is "
+                "bound to %s; refusing the token and clearing the confirmed "
+                "identity. Create a separate Bot for another Telegram bot.",
+                bot.id,
+                telegram_bot_id,
+                stored_id,
+            )
+            Bot.objects.filter(pk=bot.pk).update(
+                telegram_usernames=[],
+                updated_at=timezone.now(),
+            )
+            bot.telegram_usernames = []
+            return False
+
+        Bot.objects.filter(pk=bot.pk).update(
+            telegram_bot_id=telegram_bot_id,
+            telegram_usernames=usernames,
+            updated_at=timezone.now(),
+        )
+
+    bot.telegram_bot_id = telegram_bot_id
     bot.telegram_usernames = usernames
     if not usernames:
         logger.warning("Bot %s: getMe returned no username", bot.id)
@@ -321,6 +376,17 @@ def telegram_ack(job_id: int) -> None:
         if job.ack_finished_at is not None:
             logger.debug("telegram_ack: job %d already acknowledged", job_id)
             return
+        if not credentials_usable(job.bot):
+            # The attempt stays unfinished: processing must not start while the
+            # current token is not confirmed for this bot, because the
+            # acknowledgement would be sent with a token that may belong to
+            # another Telegram bot. The recovery poll re-plans the chain.
+            logger.warning(
+                "telegram_ack: job %d skipped, bot %d has unconfirmed credentials",
+                job_id,
+                job.bot_id,
+            )
+            return
 
         callback_query = stored_callback_query(job.raw_input)
         reaction = getattr(settings, "TELEGRAM_ACK_REACTION", "")
@@ -380,6 +446,14 @@ def telegram_setup() -> None:
         # Done here rather than on Bot.save to avoid adding Telegram API calls
         # to the admin save flow. The periodic setup cycle handles it naturally.
         for bot in Bot.objects.filter(enabled=False, webhook_enabled_at__isnull=False):
+            # Deleting the webhook is an outgoing call with this token, so the
+            # token must first be proven to belong to this same Telegram bot.
+            if not refresh_bot_identity(bot):
+                logger.warning(
+                    "Bot %s: webhook cleanup skipped, credentials are not confirmed",
+                    bot.id,
+                )
+                continue
             token = bot.telegram_api_token
             try:
                 run_bot(
@@ -677,6 +751,14 @@ def telegram_deliver(job_pk: int | None = None) -> None:
                     "telegram_deliver: job %d already delivered, skipping", job_pk
                 )
                 return
+            if not credentials_usable(job.bot):
+                logger.warning(
+                    "telegram_deliver: job %d skipped, bot %d has unconfirmed "
+                    "credentials",
+                    job_pk,
+                    job.bot_id,
+                )
+                return
             if not Job.objects.filter(pk=job.pk).ready_for_delivery().exists():
                 logger.warning(
                     "telegram_deliver: job %d is not ready for delivery", job_pk
@@ -694,9 +776,18 @@ def telegram_deliver(job_pk: int | None = None) -> None:
             # Delivery follows Job creation order, not processing completion
             # order: a later Job may have been processed earlier, but the
             # subscriber still receives responses in the order it sent input.
+            # Jobs of a bot whose current token is not confirmed cannot be
+            # delivered: their token may belong to another Telegram bot. They
+            # are excluded from selection instead of being skipped after a
+            # claim, so they neither take a claim nor keep other bots' Jobs
+            # from being found.
             next_job = (
                 Job.objects.select_for_update(skip_locked=True, of=("self",))
                 .ready_for_delivery()
+                .exclude(
+                    bot__telegram_bot_id__isnull=False,
+                    bot__telegram_usernames=[],
+                )
                 .select_related("bot")
                 .order_by("created_at", "id")
                 .first()
