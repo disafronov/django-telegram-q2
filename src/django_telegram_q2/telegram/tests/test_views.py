@@ -16,6 +16,7 @@ class WebhookViewTests(TestCase):
         cls.bot = Bot.objects.create(
             name="webhook-bot",
             telegram_api_token=cls.raw_token,
+            telegram_bot_id=111,
             telegram_usernames=["WebhookBot"],
         )
 
@@ -187,6 +188,16 @@ class WebhookViewTests(TestCase):
 
     def test_returns_503_until_the_bot_identity_is_known(self):
         self.bot.telegram_usernames = []
+        self.bot.save()
+
+        response = self._post({"message": self._message(text="hello")})
+
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(IntakeBuffer.objects.exists())
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+
+    def test_returns_503_until_the_bot_id_is_bound(self):
+        self.bot.telegram_bot_id = None
         self.bot.save()
 
         response = self._post({"message": self._message(text="hello")})

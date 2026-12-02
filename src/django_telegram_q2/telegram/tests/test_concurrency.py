@@ -241,6 +241,8 @@ class ConcurrentClaimPathTests(TransactionTestCase):
         self.bot = Bot.objects.create(
             name="claim-path-bot",
             telegram_api_token="telegram-token",
+            telegram_bot_id=111,
+            telegram_usernames=["RaceBot"],
         )
 
     def job(self, *, user_id: int, processed: bool = False) -> Job:
@@ -470,6 +472,8 @@ class ConcurrentAckTests(TransactionTestCase):
         self.bot = Bot.objects.create(
             name="ack-race-bot",
             telegram_api_token="telegram-token",
+            telegram_bot_id=222,
+            telegram_usernames=["RaceBot"],
         )
 
     def job(self, **overrides) -> Job:
@@ -675,6 +679,7 @@ class ConcurrentIntakeTests(TransactionTestCase):
         self.bot = Bot.objects.create(
             name="intake-race-bot",
             telegram_api_token="telegram-token",
+            telegram_bot_id=123,
             telegram_usernames=["RaceBot"],
         )
 
@@ -951,6 +956,7 @@ class BotStateLockTests(TransactionTestCase):
         self.bot = Bot.objects.create(
             name="bot-state-lock",
             telegram_api_token="123456:ABC-DEF1234abcdef",
+            telegram_bot_id=123,
             telegram_usernames=["LockBot"],
         )
 

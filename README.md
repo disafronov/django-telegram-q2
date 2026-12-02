@@ -267,7 +267,13 @@ reported by the installed aiogram version's `getMe` (`Bot.me()` for the id,
 `Bot.usernames()` for the main username followed by the active ones). The id is
 NULL until the first successful identity fetch: nothing is derived from a token
 before Telegram confirmed it. Usernames are stored in their original spelling;
-only the comparison is case-insensitive. The command rules
+only the comparison is case-insensitive. Credentials count as confirmed only
+when both halves are present: a non-NULL `telegram_bot_id` and a non-empty
+`telegram_usernames`. `Bot.credentials_confirmed` expresses that rule in Python
+and `Bot.confirmed_credentials_q()` expresses it for ORM queries, so intake,
+polling, ACK, delivery, and the webhook lifecycle apply the same check. A bot
+without a confirmed identity may only answer `getMe`: no event is accepted and
+no other Telegram call is made for it. The command rules
 are:
 
 - `/start` and `/start argument` are commands for the bot that received them;
@@ -288,8 +294,9 @@ deliberate about failure:
 - a later `getMe` that reports the same bot id replaces the stored usernames;
 - a temporary `getMe` failure keeps the last confirmed identity, so an API
   hiccup never disables an identified bot;
-- an empty username list is stored as an empty list and blocks intake, because
-  commands cannot be matched;
+- an empty username list is stored as an empty list and blocks intake and every
+  other Telegram call of the pipeline, because commands cannot be matched and
+  the token is not proven to belong to this bot;
 - changing `telegram_api_token` clears `telegram_usernames` but keeps
   `telegram_bot_id`, so no event is accepted until the new token is confirmed
   for the same bot.
@@ -315,11 +322,14 @@ not a set of credentials:
   row for a different Telegram bot; the package never moves a record between
   bots and never transfers history between them.
 
-Before the first successful `getMe` the record has no identity yet, so the
-configured token is used as is; it is adopted as the record's identity once
-`getMe` confirms it. For an existing row created before `telegram_bot_id` was
-introduced, the first `telegram_setup` cycle performs that confirmation and
-fills the field.
+Before the first successful `getMe` the record has no identity yet: the id is
+NULL and the token is not used by the pipeline. Only the identity fetch itself
+runs for such a bot — `telegram_setup` calls `getMe` every cycle, and
+`telegram_ingest` calls it before polling. The webhook answers `503`, polling is
+skipped, ACK leaves the attempt unfinished, and delivery neither claims nor
+executes a Job until `getMe` reports the bot id and a username. For an existing
+row created before `telegram_bot_id` was introduced, the first `telegram_setup`
+cycle binds the id, which unblocks the record automatically.
 
 ### Per-subscriber FIFO sequences
 
@@ -807,8 +817,8 @@ follow the normal `Job` lifecycle (including any project-specific cleanup).
   updates, the app deletes the webhook and falls back to `telegram_ingest`
   long-polling. After `WEBHOOK_COOLDOWN_SECONDS` it retries webhook
   registration.
-- `telegram_ingest` polls only for bots whose identity is known; it fetches a
-  missing identity first and skips the bot when `getMe` fails. Updates fetched
+- `telegram_ingest` polls only for bots whose identity is confirmed; it fetches
+  a missing identity first and skips the bot when `getMe` fails. Updates fetched
   by a long poll are accepted only if, at commit time, the bot is still
   enabled, still uses the token the request was made with, and still has an
   identity. Otherwise the batch is dropped and the offset is not advanced, so
@@ -931,9 +941,10 @@ usernames reported by `getMe`. `0012_bot_telegram_bot_id` adds
 bound to. Neither migration derives an identity from unverified data: existing
 rows keep `telegram_bot_id` NULL and their current usernames, and the first
 `telegram_setup` cycle after the upgrade calls `getMe` once per enabled bot to
-bind the id and confirm the token. Until that cycle completes, an existing bot
-with confirmed usernames keeps working as before, and a bot without usernames
-answers `503` on the webhook and is skipped by polling. Make sure the tokens in
+bind the id and confirm the token. Until that cycle completes, an existing row
+is blocked: the webhook answers `503`, polling is skipped, and ACK and delivery
+wait, because confirmation now requires the bound id as well as the usernames.
+Make sure the tokens in
 the database are the tokens of the bot each row is meant to represent before
 that first confirmation: the first successful `getMe` adopts the bot id, and a
 later token of another Telegram bot is refused and has to be replaced with a

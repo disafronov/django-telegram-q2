@@ -16,7 +16,6 @@ from django.utils import timezone
 from ..intake import accept_telegram_update
 from ..models import Bot, IntakeBuffer, Job, TelegramUpdateReceipt
 from ..tasks import (
-    credentials_usable,
     refresh_bot_identity,
     telegram_ack,
     telegram_deliver,
@@ -169,6 +168,7 @@ class PipelineTaskBranchTests(TestCase):
         cls.bot = Bot.objects.create(
             name="task-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=123,
             telegram_usernames=["TaskBot"],
         )
 
@@ -182,6 +182,28 @@ class PipelineTaskBranchTests(TestCase):
         self.bot.refresh_from_db()
         self.assertEqual(self.bot.telegram_update_offset, 0)
         self.assertFalse(Job.objects.exists())
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ingest_skips_a_bot_invalidated_after_iteration(self, run_bot):
+        locked = Bot(
+            pk=self.bot.pk,
+            name=self.bot.name,
+            telegram_api_token=self.bot.telegram_api_token,
+            telegram_bot_id=self.bot.telegram_bot_id,
+            telegram_usernames=[],
+        )
+        with patch(
+            "django_telegram_q2.telegram.tasks.Bot.objects.select_for_update"
+        ) as select_for_update:
+            select_for_update.return_value.filter.return_value.first.return_value = (
+                locked
+            )
+
+            telegram_ingest()
+
+        run_bot.assert_not_called()
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_update_offset, 0)
 
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_ingest_skips_bot_deleted_between_transactions(self, run_bot):
@@ -439,6 +461,7 @@ class WebhookManagementTests(TestCase):
         cls.bot = Bot.objects.create(
             name="webhook-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=123,
         )
 
     def setUp(self):
@@ -995,6 +1018,8 @@ class TelegramAckTests(TestCase):
         cls.bot = Bot.objects.create(
             name="ack-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=123,
+            telegram_usernames=["TaskBot"],
         )
 
     @patch("aiogram.Bot.set_message_reaction", autospec=True)
@@ -1294,7 +1319,7 @@ class BotIdentityRefreshTests(TestCase):
             accept_telegram_update(self.bot, make_update(100)),
             "unavailable",
         )
-        self.assertFalse(credentials_usable(self.bot))
+        self.assertFalse(self.bot.credentials_confirmed)
 
         job = Job.objects.create(
             bot=self.bot,
@@ -1372,6 +1397,64 @@ class BotIdentityRefreshTests(TestCase):
         self.bot.refresh_from_db()
         self.assertIsNotNone(self.bot.webhook_enabled_at)
 
+    @patch("django_telegram_q2.telegram.tasks.fetch_bot_identity")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    @patch("django_telegram_q2.telegram.tasks.logger")
+    def test_disabled_bot_cleanup_waits_for_a_confirmed_identity(
+        self,
+        logger,
+        run_bot,
+        fetch_identity,
+    ):
+        self.bot.enabled = False
+        self.bot.webhook_enabled_at = timezone.now()
+        self.bot.telegram_usernames = ["LegacyBot"]
+        self.bot.save()
+        fetch_identity.side_effect = RuntimeError("api down")
+
+        telegram_setup()
+
+        run_bot.assert_not_called()
+        logger.warning.assert_called()
+        self.bot.refresh_from_db()
+        self.assertIsNotNone(self.bot.webhook_enabled_at)
+
+    @patch("django_telegram_q2.telegram.tasks.fetch_bot_identity")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ingest_confirms_an_unbound_bot_before_polling(
+        self,
+        run_bot,
+        fetch_identity,
+    ):
+        self.bot.telegram_usernames = ["LegacyBot"]
+        self.bot.save()
+        fetch_identity.return_value = (111, ["LegacyBot"])
+        run_bot.return_value = []
+
+        telegram_ingest()
+
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_bot_id, 111)
+        run_bot.assert_called_once()
+        self.assertEqual(run_bot.call_args.args[0], _TOKEN)
+
+    @patch("django_telegram_q2.telegram.tasks.fetch_bot_identity")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ingest_does_not_poll_without_a_confirmed_identity(
+        self,
+        run_bot,
+        fetch_identity,
+    ):
+        self.bot.telegram_usernames = ["LegacyBot"]
+        self.bot.save()
+        fetch_identity.side_effect = RuntimeError("api down")
+
+        telegram_ingest()
+
+        run_bot.assert_not_called()
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_update_offset, 0)
+
     def test_returning_the_correct_token_restores_the_identity(self):
         self.assertTrue(self.refresh(111, ("BoundBot",)))
         self.assertFalse(self.refresh(222, ("OtherBot",)))
@@ -1383,4 +1466,4 @@ class BotIdentityRefreshTests(TestCase):
         self.bot.refresh_from_db()
         self.assertEqual(self.bot.telegram_bot_id, 111)
         self.assertEqual(self.bot.telegram_usernames, ["RestoredBot"])
-        self.assertTrue(credentials_usable(self.bot))
+        self.assertTrue(self.bot.credentials_confirmed)

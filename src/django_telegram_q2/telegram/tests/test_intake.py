@@ -107,6 +107,7 @@ class TelegramUpdateIntakeTests(TestCase):
         cls.bot = Bot.objects.create(
             name="intake-bot",
             telegram_api_token="telegram-token",
+            telegram_bot_id=111,
             telegram_usernames=["IntakeBot", "AltIntakeBot"],
         )
 
@@ -164,6 +165,18 @@ class TelegramUpdateIntakeTests(TestCase):
         self.assertFalse(IntakeBuffer.objects.exists())
         self.assertFalse(Job.objects.exists())
 
+    def test_refuses_events_until_the_telegram_bot_id_is_bound(self):
+        self.bot.telegram_bot_id = None
+        self.bot.telegram_usernames = ["IntakeBot", "AltIntakeBot"]
+        self.bot.save()
+
+        self.assertEqual(
+            accept_telegram_update(self.bot, message_update(100)),
+            "unavailable",
+        )
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+        self.assertFalse(IntakeBuffer.objects.exists())
+
     def test_separates_users_of_one_group_chat(self):
         accept_telegram_update(self.bot, message_update(100, user_id=1))
         accept_telegram_update(self.bot, message_update(101, user_id=2))
@@ -202,6 +215,7 @@ class ConcurrentBufferCreationTests(TestCase):
         cls.bot = Bot.objects.create(
             name="concurrent-bot",
             telegram_api_token="telegram-token",
+            telegram_bot_id=111,
             telegram_usernames=["IntakeBot"],
         )
 
@@ -287,6 +301,7 @@ class CommandIntakeTests(TestCase):
         cls.bot = Bot.objects.create(
             name="command-bot",
             telegram_api_token="telegram-token",
+            telegram_bot_id=111,
             telegram_usernames=["CommandBot", "AltCommandBot"],
         )
 
@@ -397,6 +412,7 @@ class CallbackQueryIntakeTests(TestCase):
         cls.bot = Bot.objects.create(
             name="callback-bot",
             telegram_api_token="telegram-token",
+            telegram_bot_id=111,
             telegram_usernames=["CallbackBot"],
         )
 
@@ -477,6 +493,7 @@ class StaleBotInstanceTests(TestCase):
         self.bot = Bot.objects.create(
             name="stale-bot",
             telegram_api_token="telegram-token",
+            telegram_bot_id=111,
             telegram_usernames=["StaleBot"],
         )
 

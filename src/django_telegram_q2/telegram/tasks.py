@@ -167,19 +167,6 @@ def _update_bot_state(bot: Bot, token: str, **fields: Any) -> bool:
     )
 
 
-def credentials_usable(bot: Bot) -> bool:
-    """Return whether the current token may be used for Telegram calls.
-
-    Before the first successful ``getMe`` the record has no identity yet, so
-    the token is simply the configured one. Once the record is bound to a
-    Telegram bot, only a token confirmed for that same bot may be used: a token
-    change clears the confirmed usernames, and until the new token is confirmed
-    it could belong to another Telegram bot. Intake, ACK, and delivery must not
-    act with such a token.
-    """
-    return bot.telegram_bot_id is None or bot.credentials_confirmed
-
-
 def refresh_bot_identity(bot: Bot) -> bool:
     """Confirm the current token against the bot's stored identity.
 
@@ -246,7 +233,7 @@ def refresh_bot_identity(bot: Bot) -> bool:
     bot.telegram_usernames = usernames
     if not usernames:
         logger.warning("Bot %s: getMe returned no username", bot.id)
-    return bool(usernames)
+    return bot.credentials_confirmed
 
 
 def _manage_webhook_for_bot(bot: Bot) -> bool:
@@ -376,11 +363,12 @@ def telegram_ack(job_id: int) -> None:
         if job.ack_finished_at is not None:
             logger.debug("telegram_ack: job %d already acknowledged", job_id)
             return
-        if not credentials_usable(job.bot):
+        if not job.bot.credentials_confirmed:
             # The attempt stays unfinished: processing must not start while the
-            # current token is not confirmed for this bot, because the
-            # acknowledgement would be sent with a token that may belong to
-            # another Telegram bot. The recovery poll re-plans the chain.
+            # identity is not confirmed, because the acknowledgement would be
+            # sent with a token that may belong to another Telegram bot, or
+            # before Telegram told us which bot the token belongs to. The
+            # recovery poll re-plans the chain after confirmation.
             logger.warning(
                 "telegram_ack: job %d skipped, bot %d has unconfirmed credentials",
                 job_id,
@@ -507,7 +495,7 @@ def telegram_ingest() -> None:
                 # verified identity as the webhook. telegram_setup refreshes it
                 # periodically; this only covers a bot whose identity is still
                 # missing, for example right after a token change.
-                if not bot.telegram_usernames and not refresh_bot_identity(bot):
+                if not bot.credentials_confirmed and not refresh_bot_identity(bot):
                     continue
 
                 # Lightweight lock on the Bot row: skip_locked=True avoids
@@ -519,6 +507,12 @@ def telegram_ingest() -> None:
                         .first()
                     )
                     if locked is None:
+                        continue
+                    # The pre-check used the instance read before the lock; a
+                    # token change or an identity invalidation may have
+                    # committed since. Re-check the current row so getUpdates
+                    # never runs for a bot whose identity is not confirmed.
+                    if not locked.credentials_confirmed:
                         continue
                     offset = locked.telegram_update_offset or None
 
@@ -562,7 +556,7 @@ def telegram_ingest() -> None:
                     if (
                         not current.enabled
                         or current.telegram_api_token != locked.telegram_api_token
-                        or not current.telegram_usernames
+                        or not current.credentials_confirmed
                     ):
                         logger.info(
                             "Bot %s: state changed during long polling, "
@@ -751,7 +745,7 @@ def telegram_deliver(job_pk: int | None = None) -> None:
                     "telegram_deliver: job %d already delivered, skipping", job_pk
                 )
                 return
-            if not credentials_usable(job.bot):
+            if not job.bot.credentials_confirmed:
                 logger.warning(
                     "telegram_deliver: job %d skipped, bot %d has unconfirmed "
                     "credentials",
@@ -776,18 +770,15 @@ def telegram_deliver(job_pk: int | None = None) -> None:
             # Delivery follows Job creation order, not processing completion
             # order: a later Job may have been processed earlier, but the
             # subscriber still receives responses in the order it sent input.
-            # Jobs of a bot whose current token is not confirmed cannot be
-            # delivered: their token may belong to another Telegram bot. They
-            # are excluded from selection instead of being skipped after a
-            # claim, so they neither take a claim nor keep other bots' Jobs
-            # from being found.
+            # Jobs of a bot without a confirmed identity cannot be delivered:
+            # its token may belong to another Telegram bot, or Telegram never
+            # confirmed which bot it belongs to. They are excluded from
+            # selection instead of being skipped after a claim, so they neither
+            # take a claim nor keep other bots' Jobs from being found.
             next_job = (
                 Job.objects.select_for_update(skip_locked=True, of=("self",))
                 .ready_for_delivery()
-                .exclude(
-                    bot__telegram_bot_id__isnull=False,
-                    bot__telegram_usernames=[],
-                )
+                .filter(Bot.confirmed_credentials_q("bot__"))
                 .select_related("bot")
                 .order_by("created_at", "id")
                 .first()
