@@ -252,11 +252,13 @@ partial indexes `tg_job_fifo_processing_idx` and `tg_job_fifo_delivery_idx`, so
 the database decides the order rather than the Django Q2 broker.
 
 Concurrency relies on row locking. Claims use `select_for_update()` with
-`skip_locked=True`; a locked or already-claimed earlier Job still blocks its
-successors because the FIFO predicate depends on committed stage completion, not
-on whether a row is locked. A second guard excludes a subscriber whose same
-stage is already claimed by another Job, so a reopened historical Job cannot run
-in parallel with a Job that is currently in flight. Intake creation is
+`skip_locked=True` and `of=("self",)`: only the Job row is locked, so the joined
+`Bot` row never serializes unrelated subscribers that share the bot. A locked or
+already-claimed earlier Job still blocks its successors because the FIFO
+predicate depends on committed stage completion, not on whether a row is
+locked. A second guard excludes a subscriber whose same stage is already claimed
+by another Job, so a reopened historical Job cannot run in parallel with a Job
+that is currently in flight. Intake creation is
 serialized per subscriber by the partial unique constraint on open buffers plus
 a lock on the subscriber's newest Job, so an earlier Job cannot become visible
 after a later Job was already claimed. There are no global processing or
@@ -275,6 +277,14 @@ Later Jobs that already finished stay finished; they are not reordered or
 re-run. Any later Job that is still unfinished waits for the reopened Job,
 because FIFO is defined by Job creation order. `created_at` is never rewritten
 and no additional sequence numbers exist.
+
+Admin retries are transactional and take the same subscriber sequence locks as
+claims and Job creation. A Job whose processing or delivery stage still holds a
+claim is skipped, and its attachments are kept. Retrying for processing skips a
+Job with an active processing **or** delivery claim; retrying for delivery skips
+a Job with an active delivery claim. A crashed claim is skipped until stale
+recovery releases it. The admin message reports how many Jobs were reopened and
+how many were skipped.
 
 SQLite used by the default test run ignores `select_for_update()`, so the
 ordering tests prove predicate and hand-off logic, not row-level concurrency.
@@ -670,6 +680,8 @@ make all          # lint → test → dead-code
 ```
 
 Tests run against SQLite in-memory by default, and against PostgreSQL when
-`DATABASE_HOST` is set (e.g. via `compose.yml`).
+`DATABASE_HOST` is set (e.g. via `compose.yml`). SQLite ignores row locks, so
+the concurrency tests in `test_concurrency.py` are skipped there and only run
+on PostgreSQL.
 
 <!-- refactor: deps -->
