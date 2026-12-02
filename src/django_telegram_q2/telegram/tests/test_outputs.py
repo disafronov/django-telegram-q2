@@ -92,6 +92,7 @@ class AttachmentTestCase(TestCase):
         self.bot = Bot.objects.create(
             name="output-bot",
             telegram_api_token="123456:ABC-DEF1234abcdef",
+            ack_reaction="\U0001f914",
         )
         self.job = Job.objects.create(
             user_id=1,
@@ -374,6 +375,7 @@ class StoreResultDatabaseTests(AttachmentTestCase):
             raw_input=[],
             processing_started_at=timezone.now(),
             ack_finished_at=timezone.now(),
+            ack_reaction="\U0001f914",
         )
 
         outputs.store_error(job, "handler failed")
@@ -390,7 +392,6 @@ class StoreResultDatabaseTests(AttachmentTestCase):
         self.assertEqual(job.raw_output[1]["reply_to_message_id"], 456)
         self.assertTrue(job.raw_output[1]["allow_sending_without_reply"])
 
-    @override_settings(TELEGRAM_ACK_REACTION="")
     def test_store_error_without_ack_skips_the_reaction_removal(self):
         job = Job.objects.create(
             user_id=1,
@@ -400,6 +401,7 @@ class StoreResultDatabaseTests(AttachmentTestCase):
             raw_input=[],
             processing_started_at=timezone.now(),
             ack_finished_at=timezone.now(),
+            ack_reaction="",
         )
 
         outputs.store_error(job, "handler failed")

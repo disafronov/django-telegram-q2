@@ -334,11 +334,11 @@ def telegram_ack(job_id: int) -> None:
     cleaned up after delivery. Processing depends on the attempt finishing,
     never on the Bot API call succeeding.
 
-    A message or command Job is acknowledged with the service reaction on its
-    source message. A callback query Job is acknowledged with
+    A message or command Job is acknowledged with the Bot's configured service
+    reaction on its source message. A callback query Job is acknowledged with
     ``answerCallbackQuery``: no reaction is set on a message that carries an
     inline keyboard, the answer has no automatic text or alert, and it does not
-    depend on ``TELEGRAM_ACK_REACTION``.
+    depend on the Bot reaction setting.
 
     Concurrency and replay are handled by locking the Job row without waiting:
     a duplicate or stale chain finds the row already claimed or already
@@ -377,8 +377,9 @@ def telegram_ack(job_id: int) -> None:
             return
 
         callback_query = stored_callback_query(job.raw_input)
-        reaction = getattr(settings, "TELEGRAM_ACK_REACTION", "")
+        reaction = job.bot.ack_reaction
         message_id = job.message_id
+        service_reaction = ""
         if callback_query is not None:
             try:
                 run_bot(
@@ -411,12 +412,19 @@ def telegram_ack(job_id: int) -> None:
                     exc,
                     exc_info=settings.DEBUG,
                 )
+            else:
+                # Snapshot what was actually set. Delivery uses this value, not
+                # the Bot's current setting, so a later change cannot remove a
+                # reaction that was never set or leave the service reaction
+                # behind after it was.
+                service_reaction = reaction
 
         # Stamp the completion, not the start: the attempt includes the Bot
         # API call above.
         finished_at = timezone.now()
         Job.objects.filter(pk=job.pk).update(
             ack_finished_at=finished_at,
+            ack_reaction=service_reaction,
             updated_at=finished_at,
         )
 
@@ -864,26 +872,26 @@ def telegram_deliver(job_pk: int | None = None) -> None:
 
 
 def _flush_due_buffer(buffer_pk: int) -> None:
-    """Flush an intake buffer if its debounce window has elapsed.
+    """Flush an intake buffer if its bot's debounce window has elapsed.
 
     Called from a Q2 ``Schedule.ONCE`` task scheduled by
-    ``accept_telegram_message`` after every create/update.  If the buffer
-    has already been flushed or is still within the debounce window the call
-    is a no-op — another schedule or the safety backstop will pick it up.
+    ``accept_telegram_message`` after every create/update. The buffer row is
+    locked and re-read, so a message appended by a concurrent intake is seen
+    before readiness is decided; a fresh buffer, an already flushed one, or a
+    bot whose window grew in the meantime is left to the next schedule or the
+    periodic safety backstop.
     """
-    debounce = getattr(settings, "TELEGRAM_INTAKE_DEBOUNCE_SECONDS", 10)
-    cutoff = timezone.now() - timedelta(seconds=debounce)
-
     with transaction.atomic():
         buffer = (
-            IntakeBuffer.objects.filter(pk=buffer_pk, flushed_at__isnull=True)
-            .select_for_update(skip_locked=True)
+            IntakeBuffer.objects.select_for_update(skip_locked=True, of=("self",))
+            .select_related("bot")
+            .filter(pk=buffer_pk, flushed_at__isnull=True)
             .first()
         )
         if buffer is None:
             return
 
-        if buffer.last_received_at >= cutoff:
+        if not buffer.is_due(timezone.now()):
             return
 
         _flush_intake(buffer)
@@ -893,22 +901,31 @@ def telegram_flush_intake_buffers() -> None:
     """Flush due intake buffers into Job records.
 
     Safety backstop for the last open group. The primary flush happens
-    immediately inside accept_telegram_message when a new message crosses
-    the debounce boundary. This task catches any leftover open buffer
-    that never saw a follow-up message.
+    immediately inside accept_telegram_message when a new message crosses the
+    debounce boundary. This task catches any leftover open buffer that never
+    saw a follow-up message. Candidates are selected with the same receive
+    clock and per-bot window as intake, then each row is locked and re-read
+    before its readiness is decided, so a concurrent append is never flushed
+    early and every bot's own window is applied to its buffers.
     """
-    debounce = getattr(settings, "TELEGRAM_INTAKE_DEBOUNCE_SECONDS", 10)
-    cutoff = timezone.now() - timedelta(seconds=debounce)
-    buffers = IntakeBuffer.objects.filter(
-        flushed_at__isnull=True, last_received_at__lt=cutoff
-    )
-    for buffer in buffers:
+    now = timezone.now()
+    candidates = [
+        buffer.pk
+        for buffer in IntakeBuffer.objects.filter(
+            flushed_at__isnull=True
+        ).select_related("bot")
+        if buffer.is_due(now)
+    ]
+    for buffer_pk in candidates:
         with transaction.atomic():
             refetched = (
-                IntakeBuffer.objects.select_for_update()
-                .filter(pk=buffer.pk, flushed_at__isnull=True)
+                IntakeBuffer.objects.select_for_update(skip_locked=True, of=("self",))
+                .select_related("bot")
+                .filter(pk=buffer_pk, flushed_at__isnull=True)
                 .first()
             )
             if refetched is None:
+                continue
+            if not refetched.is_due(timezone.now()):
                 continue
             _flush_intake(refetched)

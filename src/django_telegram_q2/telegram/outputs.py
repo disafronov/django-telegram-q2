@@ -10,7 +10,6 @@ from aiogram.methods import SendMessage, SetMessageReaction
 from aiogram.methods.base import TelegramMethod
 from aiogram.types import BufferedInputFile, InputFile
 from aiogram.utils.serialization import deserialize_telegram_object
-from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
 from django.utils import timezone
@@ -94,11 +93,6 @@ def serialize_methods(
     return serialized, files
 
 
-def ack_reaction_enabled() -> bool:
-    """Return whether the service ACK reaction is configured at all."""
-    return bool(getattr(settings, "TELEGRAM_ACK_REACTION", ""))
-
-
 def targets_source_message(job: Job, method: TelegramMethod[Any]) -> bool:
     """Return whether *method* changes the reaction of the Job's message.
 
@@ -116,15 +110,18 @@ def targets_source_message(job: Job, method: TelegramMethod[Any]) -> bool:
 def _ack_cleanup_method(job: Job) -> SetMessageReaction | None:
     """Return the operation that removes the service ACK reaction, if any.
 
-    A reaction can only exist when ACK is configured, the attempt finished, and
-    the Job has a source message that received a reaction. A Job created from a
+    A reaction can only exist when this Job's ACK attempt actually set one: the
+    attempt stored that reaction in ``Job.ack_reaction`` as a snapshot of the
+    Bot setting, so a later settings change cannot make delivery remove a
+    reaction the package never set or leave one behind. The attempt must have
+    finished and the Job must have a source message. A Job created from a
     callback query got ``answerCallbackQuery`` instead, so it never has a
     service reaction to remove. The returned operation is a normal delivery
     operation: the delivery policy, not this helper, decides what happens when
     Telegram rejects it.
     """
     if (
-        not ack_reaction_enabled()
+        not job.ack_reaction
         or job.ack_finished_at is None
         or job.message_id is None
         or stored_callback_query(job.raw_input) is not None
