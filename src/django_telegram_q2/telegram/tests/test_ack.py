@@ -182,6 +182,39 @@ class AckTaskTests(AckTestCase):
         )
 
     @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_completion_time_is_taken_after_the_api_call(self, run_bot):
+        started = timezone.now()
+        finished = started + timedelta(seconds=7)
+        clock = {"now": started}
+        events: list[str] = []
+
+        class SlowBot:
+            async def set_message_reaction(self, **kwargs):
+                events.append("reaction")
+                clock["now"] = finished
+
+        async def _run(_token, action):
+            await action(SlowBot())
+
+        run_bot.side_effect = lambda _token, action: async_to_sync(_run)(_token, action)
+
+        def fake_now():
+            events.append("now")
+            return clock["now"]
+
+        job = self.job(ack=False)
+        with patch(
+            "django_telegram_q2.telegram.tasks.timezone.now",
+            side_effect=fake_now,
+        ):
+            telegram_ack(job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.ack_finished_at, finished)
+        self.assertEqual(job.updated_at, finished)
+        self.assertEqual(events, ["reaction", "now"])
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_telegram_failure_still_finishes_the_attempt(self, run_bot):
         run_bot.side_effect = TelegramServerError(
             SetMessageReaction(chat_id=123, message_id=456),
