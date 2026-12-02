@@ -868,6 +868,101 @@ class JobAdminTests(TestCase):
         self.assertIn(self.job.bot.name, str(buffer))
 
 
+class JobAdminSearchTests(TestCase):
+    """Admin search covers JSON input text and both error columns."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(
+            name="admin-search-bot",
+            telegram_api_token="telegram-token",
+        )
+        cls.json_job = Job.objects.create(
+            user_id=1,
+            bot=cls.bot,
+            chat_id=1,
+            raw_input=[
+                {
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 1,
+                        "text": "Nested Report_Alpha content",
+                    },
+                }
+            ],
+        )
+        cls.processing_job = Job.objects.create(
+            user_id=1,
+            bot=cls.bot,
+            chat_id=2,
+            raw_input=[],
+            processing_error="processing_beta failed",
+        )
+        cls.delivery_job = Job.objects.create(
+            user_id=1,
+            bot=cls.bot,
+            chat_id=3,
+            raw_input=[],
+            delivery_error="delivery_gamma failed",
+        )
+        cls.unicode_job = Job.objects.create(
+            user_id=1,
+            bot=cls.bot,
+            chat_id=4,
+            raw_input=[
+                {
+                    "update_id": 2,
+                    "message": {
+                        "message_id": 2,
+                        "text": "Unicode ✅ content",
+                    },
+                }
+            ],
+        )
+
+    def search(self, term: str) -> set[int]:
+        admin = JobAdmin(Job, AdminSite())
+        queryset = admin.get_queryset(MagicMock())
+        results, _may_have_duplicates = admin.get_search_results(
+            MagicMock(),
+            queryset,
+            term,
+        )
+        return set(results.values_list("pk", flat=True))
+
+    def test_search_matches_json_input_content(self):
+        self.assertEqual(self.search("Report_Alpha"), {self.json_job.pk})
+
+    def test_search_is_case_insensitive_for_json_input(self):
+        self.assertEqual(self.search("report_alpha"), {self.json_job.pk})
+
+    def test_search_still_matches_processing_error(self):
+        self.assertEqual(self.search("processing_beta"), {self.processing_job.pk})
+
+    def test_search_still_matches_delivery_error(self):
+        self.assertEqual(self.search("delivery_gamma"), {self.delivery_job.pk})
+
+    def test_search_matches_unicode_json_input(self):
+        self.assertEqual(self.search("✅"), {self.unicode_job.pk})
+
+    def test_quoted_search_terms_are_unescaped(self):
+        self.assertEqual(self.search('"Report_Alpha"'), {self.json_job.pk})
+
+    def test_empty_search_keeps_the_full_queryset(self):
+        self.assertEqual(
+            self.search(""),
+            {
+                self.json_job.pk,
+                self.processing_job.pk,
+                self.delivery_job.pk,
+                self.unicode_job.pk,
+            },
+        )
+
+    def test_search_without_a_match_returns_nothing(self):
+        self.assertEqual(self.search("absent_term"), set())
+
+
 class JobAdminDeletionTests(TestCase):
     @classmethod
     def setUpTestData(cls):
