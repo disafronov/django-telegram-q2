@@ -437,12 +437,28 @@ def telegram_ingest() -> None:
                 # Offset gate + ingestion + offset advance in one atomic block.
                 # The second select_for_update re-reads the Bot row (now locked with
                 # no skip_locked) to verify the offset hasn't been claimed by another
-                # worker between the first lock and get_updates.
+                # worker between the first lock and get_updates. The same read also
+                # detects a token change, a disable, or an identity invalidation that
+                # happened while the long poll was running: the fetched updates were
+                # requested with the old token and must then be dropped instead of
+                # being accepted under the new state.
                 with transaction.atomic():
                     current = (
                         Bot.objects.select_for_update().filter(pk=locked.pk).first()
                     )
                     if current is None:
+                        continue
+                    if (
+                        not current.enabled
+                        or current.telegram_api_token != locked.telegram_api_token
+                        or not current.telegram_usernames
+                    ):
+                        logger.info(
+                            "Bot %s: state changed during long polling, "
+                            "dropping %d update(s)",
+                            current.id,
+                            len(updates),
+                        )
                         continue
                     if (
                         current.telegram_update_offset is not None
@@ -452,7 +468,7 @@ def telegram_ingest() -> None:
 
                     ingested = 0
                     for update in updates:
-                        if accept_telegram_update(current, update):
+                        if accept_telegram_update(current, update) == "accepted":
                             ingested += 1
 
                     if ingested:
