@@ -18,6 +18,7 @@ class WebhookViewTests(TestCase):
             telegram_api_token=cls.raw_token,
             telegram_bot_id=111,
             telegram_usernames=["WebhookBot"],
+            intake_debounce_seconds=10,
         )
 
     def _url(self) -> str:

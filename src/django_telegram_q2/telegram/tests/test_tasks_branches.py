@@ -170,6 +170,7 @@ class PipelineTaskBranchTests(TestCase):
             telegram_api_token=_TOKEN,
             telegram_bot_id=123,
             telegram_usernames=["TaskBot"],
+            intake_debounce_seconds=10,
         )
 
     @patch(
@@ -1020,6 +1021,7 @@ class TelegramAckTests(TestCase):
             telegram_api_token=_TOKEN,
             telegram_bot_id=123,
             telegram_usernames=["TaskBot"],
+            ack_reaction="\U0001f914",
         )
 
     @patch("aiogram.Bot.set_message_reaction", autospec=True)
@@ -1066,8 +1068,9 @@ class TelegramAckTests(TestCase):
 
         mock_logger.error.assert_called_once()
 
-    @override_settings(TELEGRAM_ACK_REACTION="")
     def test_ack_skipped_when_reaction_empty(self):
+        self.bot.ack_reaction = ""
+        self.bot.save(update_fields=["ack_reaction"])
         job = Job.objects.create(
             user_id=1,
             bot=self.bot,
@@ -1095,6 +1098,7 @@ class IntakeFlushTests(TestCase):
         cls.bot = Bot.objects.create(
             name="flush-bot",
             telegram_api_token=_TOKEN,
+            intake_debounce_seconds=10,
         )
 
     def test_flush_creates_job_from_due_buffer(self):
@@ -1128,7 +1132,7 @@ class IntakeFlushTests(TestCase):
             bot=self.bot,
             chat_id="123",
             updates=[update_payload(make_update(1, text="fresh"))],
-            last_message_ts=1700000000,
+            last_message_ts=int(now.timestamp()),
             last_received_at=now,
         )
 
@@ -1177,6 +1181,7 @@ class IntakeFlushTests(TestCase):
         with patch.object(type(IntakeBuffer.objects), "select_for_update") as mock_sfu:
             mock_qs = MagicMock()
             mock_sfu.return_value = mock_qs
+            mock_qs.select_related.return_value = mock_qs
             mock_qs.filter.return_value.first.return_value = None
             telegram_flush_intake_buffers()
 
@@ -1209,13 +1214,70 @@ class IntakeFlushTests(TestCase):
             bot=self.bot,
             chat_id="123",
             updates=[update_payload(make_update(1, text="fresh"))],
-            last_message_ts=1700000000,
+            last_message_ts=int(timezone.now().timestamp()),
             last_received_at=timezone.now(),
         )
 
         from ..tasks import _flush_due_buffer
 
         _flush_due_buffer(buffer.pk)
+
+        self.assertFalse(Job.objects.exists())
+        buffer.refresh_from_db()
+        self.assertIsNone(buffer.flushed_at)
+
+    def test_flush_due_buffer_rechecks_after_the_lock(self):
+        old = timezone.now() - timedelta(seconds=60)
+        buffer = IntakeBuffer.objects.create(
+            user_id=1,
+            bot=self.bot,
+            chat_id="123",
+            updates=[update_payload(make_update(1, text="raced"))],
+            last_message_ts=1700000000,
+            last_received_at=old,
+        )
+        # Simulate an append committed by a concurrent intake after this flush
+        # read the row but before it acquired the lock.
+        fresh = IntakeBuffer.objects.get(pk=buffer.pk)
+        fresh.last_message_ts = int(timezone.now().timestamp())
+        fresh.last_received_at = timezone.now()
+
+        from ..tasks import _flush_due_buffer
+
+        with patch.object(type(IntakeBuffer.objects), "select_for_update") as mock_sfu:
+            mock_qs = MagicMock()
+            mock_sfu.return_value = mock_qs
+            mock_qs.select_related.return_value = mock_qs
+            mock_qs.filter.return_value = mock_qs
+            mock_qs.first.return_value = fresh
+            _flush_due_buffer(buffer.pk)
+
+        self.assertFalse(Job.objects.exists())
+        buffer.refresh_from_db()
+        self.assertIsNone(buffer.flushed_at)
+
+    def test_periodic_flush_rechecks_after_the_lock(self):
+        old = timezone.now() - timedelta(seconds=60)
+        buffer = IntakeBuffer.objects.create(
+            user_id=1,
+            bot=self.bot,
+            chat_id="123",
+            updates=[update_payload(make_update(1, text="raced"))],
+            last_message_ts=1700000000,
+            last_received_at=old,
+        )
+        fresh = IntakeBuffer.objects.get(pk=buffer.pk)
+        fresh.last_message_ts = int(timezone.now().timestamp())
+        fresh.last_received_at = timezone.now()
+
+        from ..tasks import telegram_flush_intake_buffers
+
+        with patch.object(type(IntakeBuffer.objects), "select_for_update") as mock_sfu:
+            mock_qs = MagicMock()
+            mock_sfu.return_value = mock_qs
+            mock_qs.select_related.return_value = mock_qs
+            mock_qs.filter.return_value.first.return_value = fresh
+            telegram_flush_intake_buffers()
 
         self.assertFalse(Job.objects.exists())
         buffer.refresh_from_db()

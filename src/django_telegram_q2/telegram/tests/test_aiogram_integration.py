@@ -381,6 +381,7 @@ class IngestIntegrationTests(TestCase):
             telegram_api_token=_TOKEN,
             telegram_bot_id=123,
             telegram_usernames=["integration_bot"],
+            intake_debounce_seconds=10,
         )
 
     def test_get_updates_are_deserialized_and_ingested(self):
@@ -452,9 +453,6 @@ class IngestIntegrationTests(TestCase):
         )
         self.assertEqual(buffer.message_count, 2)
 
-        IntakeBuffer.objects.filter(pk=buffer.pk).update(
-            last_received_at=datetime.now(dt_timezone.utc) - timedelta(seconds=60)
-        )
         telegram_flush_intake_buffers()
 
         job = Job.objects.get()
@@ -863,6 +861,7 @@ class AckIntegrationTests(TestCase):
             telegram_api_token=_TOKEN,
             telegram_bot_id=123,
             telegram_usernames=["integration_bot"],
+            ack_reaction="\U0001f914",
         )
 
     def _job(self):
@@ -1037,6 +1036,7 @@ class CommandAckIntegrationTests(TestCase):
             telegram_api_token=_TOKEN,
             telegram_bot_id=123,
             telegram_usernames=["integration_bot"],
+            ack_reaction="\U0001f914",
         )
 
     def test_sets_the_reaction_for_a_command(self):
@@ -1109,8 +1109,9 @@ class CallbackQueryIntegrationTests(TestCase):
         self.assertIsNotNone(job.ack_finished_at)
         self.assertTrue(transport.sessions[0].closed)
 
-    @override_settings(TELEGRAM_ACK_REACTION="")
     def test_answers_the_callback_query_with_ack_disabled(self):
+        self.bot.ack_reaction = ""
+        self.bot.save(update_fields=["ack_reaction"])
         transport = FakeTelegramTransport()
         job = self._job()
 

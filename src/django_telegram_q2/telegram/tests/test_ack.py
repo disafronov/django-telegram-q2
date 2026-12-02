@@ -26,6 +26,7 @@ from ..tasks import (
 from ..worker import Worker
 
 _TOKEN = "123456:ABC-DEF1234abcdef"
+_ACK_REACTION = "\U0001f914"
 
 
 def method_payload(method) -> dict:
@@ -112,6 +113,7 @@ class AckTestCase(TestCase):
             telegram_api_token=_TOKEN,
             telegram_bot_id=111,
             telegram_usernames=["AckBot"],
+            ack_reaction=_ACK_REACTION,
         )
 
     def job(self, *, ack: bool = True, **overrides) -> Job:
@@ -123,6 +125,7 @@ class AckTestCase(TestCase):
             "message_id": 456,
             "raw_input": [],
             "ack_finished_at": timezone.now() if ack else None,
+            "ack_reaction": _ACK_REACTION if ack else "",
         }
         values.update(overrides)
         return Job.objects.create(**values)
@@ -223,8 +226,76 @@ class AckTaskTests(AckTestCase):
         self.assertEqual(method.message_id, 456)
         self.assertEqual(
             method.reaction,
-            [ReactionTypeEmoji(emoji=settings.TELEGRAM_ACK_REACTION)],
+            [ReactionTypeEmoji(emoji=_ACK_REACTION)],
         )
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_each_bot_uses_its_own_reaction(self, run_bot):
+        other = Bot.objects.create(
+            name="other-ack-bot",
+            telegram_api_token=_TOKEN,
+            telegram_bot_id=222,
+            telegram_usernames=["OtherAckBot"],
+            ack_reaction="\U0001f44d",
+        )
+        first = self.job(ack=False)
+        second = Job.objects.create(
+            bot=other,
+            chat_id=123,
+            user_id=1,
+            message_id=456,
+            raw_input=[],
+        )
+
+        for job, expected in ((first, _ACK_REACTION), (second, "\U0001f44d")):
+            recorder = RecordingBot()
+            run_bot.side_effect = fake_run_bot(recorder)
+
+            telegram_ack(job.pk)
+
+            job.refresh_from_db()
+            self.assertEqual(job.ack_reaction, expected)
+            self.assertEqual(
+                recorder.methods[0].reaction,
+                [ReactionTypeEmoji(emoji=expected)],
+            )
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_cleanup_survives_clearing_the_bot_reaction(self, run_bot):
+        run_bot.side_effect = fake_run_bot(RecordingBot())
+        job = self.claimed_job(ack=False)
+        telegram_ack(job.pk)
+
+        self.bot.ack_reaction = ""
+        self.bot.save(update_fields=["ack_reaction"])
+        job.refresh_from_db()
+
+        outputs.store_result(job, [SendMessage(chat_id=123, text="hi")])
+
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage", "setMessageReaction"],
+        )
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_cleanup_is_not_invented_for_a_disabled_reaction(self, run_bot):
+        self.bot.ack_reaction = ""
+        self.bot.save(update_fields=["ack_reaction"])
+        job = self.claimed_job(ack=False)
+
+        telegram_ack(job.pk)
+        job.refresh_from_db()
+        self.assertEqual(job.ack_reaction, "")
+        run_bot.assert_not_called()
+
+        self.bot.ack_reaction = _ACK_REACTION
+        self.bot.save(update_fields=["ack_reaction"])
+
+        outputs.store_result(job, [])
+
+        job.refresh_from_db()
+        self.assertEqual(job.raw_output, [])
 
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_skips_a_bot_without_confirmed_credentials(self, run_bot):
@@ -311,9 +382,10 @@ class AckTaskTests(AckTestCase):
         job.refresh_from_db()
         self.assertIsNotNone(job.ack_finished_at)
 
-    @override_settings(TELEGRAM_ACK_REACTION="")
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_disabled_ack_finishes_without_calling_telegram(self, run_bot):
+        self.bot.ack_reaction = ""
+        self.bot.save(update_fields=["ack_reaction"])
         job = self.job(ack=False)
 
         telegram_ack(job.pk)
@@ -383,10 +455,11 @@ class CallbackAckTaskTests(AckTestCase):
         self.assertIsNone(method.text)
         self.assertIsNone(method.show_alert)
 
-    @override_settings(TELEGRAM_ACK_REACTION="")
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_answers_the_callback_query_with_ack_disabled(self, run_bot):
         bot = RecordingBot()
+        self.bot.ack_reaction = ""
+        self.bot.save(update_fields=["ack_reaction"])
         run_bot.side_effect = fake_run_bot(bot)
         job = self.job(ack=False, raw_input=callback_input())
 
@@ -395,6 +468,7 @@ class CallbackAckTaskTests(AckTestCase):
         self.assertIsInstance(bot.methods[0], AnswerCallbackQuery)
         job.refresh_from_db()
         self.assertIsNotNone(job.ack_finished_at)
+        self.assertEqual(job.ack_reaction, "")
 
     @patch("django_telegram_q2.telegram.tasks.logger")
     @patch("django_telegram_q2.telegram.tasks.run_bot")
@@ -612,9 +686,8 @@ class AckCleanupPlanTests(AckTestCase):
         self.assertEqual(job.raw_output[-1]["message_id"], 456)
         self.assertEqual(job.raw_output[-1]["reaction"], [])
 
-    @override_settings(TELEGRAM_ACK_REACTION="")
     def test_disabled_ack_adds_no_cleanup(self):
-        job = self.claimed_job()
+        job = self.claimed_job(ack_reaction="")
 
         outputs.store_result(job, [])
 
@@ -707,9 +780,10 @@ class AckCleanupDeliveryTests(AckTestCase):
         self.assertEqual(len(bot.methods), 1)
         self.assertIsInstance(bot.methods[0], SendMessage)
 
-    @override_settings(TELEGRAM_ACK_REACTION="")
     def test_disabled_ack_skips_the_cleanup(self):
         job = self.processed_job([])
+        Job.objects.filter(pk=job.pk).update(ack_reaction="")
+        job.refresh_from_db()
 
         outputs.store_result(job, [])
         job.refresh_from_db()

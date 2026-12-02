@@ -117,6 +117,8 @@ class BotAdmin(admin.ModelAdmin):
                     "telegram_api_token",
                     "telegram_bot_id",
                     "telegram_usernames",
+                    "intake_debounce_seconds",
+                    "ack_reaction",
                     "enabled",
                     "telegram_update_offset",
                 ),

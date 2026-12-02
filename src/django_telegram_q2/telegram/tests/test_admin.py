@@ -37,6 +37,8 @@ class BotAdminTests(SimpleTestCase):
                             "telegram_api_token",
                             "telegram_bot_id",
                             "telegram_usernames",
+                            "intake_debounce_seconds",
+                            "ack_reaction",
                             "enabled",
                             "telegram_update_offset",
                         )
@@ -88,6 +90,8 @@ class BotAdminTests(SimpleTestCase):
             [
                 "name",
                 "telegram_api_token",
+                "intake_debounce_seconds",
+                "ack_reaction",
                 "enabled",
             ],
         )
@@ -173,6 +177,7 @@ class MaskedFieldAdminFormTests(TestCase):
             data={
                 "name": "bot",
                 "telegram_api_token": "",
+                "intake_debounce_seconds": 0,
                 "enabled": True,
                 "telegram_update_offset": 0,
             },
@@ -189,6 +194,7 @@ class MaskedFieldAdminFormTests(TestCase):
             data={
                 "name": "new-bot",
                 "telegram_api_token": "",
+                "intake_debounce_seconds": 0,
                 "enabled": True,
                 "telegram_update_offset": 0,
             },
@@ -209,6 +215,7 @@ class MaskedFieldAdminFormTests(TestCase):
             data={
                 "name": "bot",
                 "telegram_api_token": "new-token",
+                "intake_debounce_seconds": 0,
                 "enabled": True,
                 "telegram_update_offset": 0,
             },
