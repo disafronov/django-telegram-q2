@@ -15,7 +15,7 @@ from datetime import timezone as dt_timezone
 from typing import Any, Iterator
 from unittest.mock import patch
 
-from aiogram.exceptions import TelegramServerError
+from aiogram.exceptions import TelegramBadRequest, TelegramServerError
 from aiogram.methods import (
     EditMessageReplyMarkup,
     EditMessageText,
@@ -39,6 +39,8 @@ from aiogram.types import (
 )
 from aiogram.utils.serialization import deserialize_telegram_object
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.utils import timezone
+from django_q.models import Schedule
 
 from .. import outputs
 from ..models import Bot, IntakeBuffer, Job
@@ -206,9 +208,15 @@ class FakeTelegramTransport:
         session_self._session = session
         return session
 
-    def fail(self, method: str, status: int, description: str) -> None:
+    def fail(
+        self,
+        method: str,
+        status: int,
+        description: str,
+        parameters: dict[str, Any] | None = None,
+    ) -> None:
         """Make *method* return a Bot API error response."""
-        self.errors[method] = (status, description)
+        self.errors[method] = (status, description, parameters)
 
     def set_updates(self, token: str, updates: list[dict[str, Any]]) -> None:
         """Return *updates* for ``getUpdates`` calls using *token*."""
@@ -217,12 +225,15 @@ class FakeTelegramTransport:
     def respond(self, request: RecordedRequest) -> tuple[int, dict[str, Any]]:
         """Build a Bot API response for a captured request."""
         if request.method in self.errors:
-            status, description = self.errors[request.method]
-            return status, {
+            status, description, parameters = self.errors[request.method]
+            error: dict[str, Any] = {
                 "ok": False,
                 "error_code": status,
                 "description": description,
             }
+            if parameters is not None:
+                error["parameters"] = parameters
+            return status, error
         if request.method == "getUpdates":
             return 200, {"ok": True, "result": self.updates.get(request.token, [])}
         if request.method == "getWebhookInfo":
@@ -501,18 +512,101 @@ class DeliveryIntegrationTests(TestCase):
         first = SendMessage(chat_id="123", text="first")
         second = SendMessage(chat_id="123", text="second")
         job = self._job([first, second])
-        transport.fail("sendMessage", 500, "api down")
+        transport.fail("sendMessage", 400, "bad request")
 
         with transport.patch():
-            with self.assertRaisesRegex(TelegramServerError, "api down"):
+            with self.assertRaisesRegex(TelegramBadRequest, "bad request"):
                 telegram_deliver(job_pk=job.pk)
 
         job.refresh_from_db()
         self.assertEqual(job.delivery_cursor, 0)
-        self.assertIn("api down", job.delivery_error)
+        self.assertIn("bad request", job.delivery_error)
         self.assertIsNotNone(job.delivery_finished_at)
+        self.assertIsNone(job.delivery_next_retry_at)
         self.assertEqual(len(transport.sessions), 1)
         self.assertTrue(transport.sessions[0].closed)
+
+    def test_temporary_failure_schedules_retry_and_closes_session(self):
+        transport = FakeTelegramTransport()
+        first = SendMessage(chat_id="123", text="first")
+        second = SendMessage(chat_id="123", text="second")
+        job = self._job([first, second])
+        transport.fail("sendMessage", 500, "api down")
+
+        with transport.patch():
+            telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 0)
+        self.assertEqual(job.delivery_attempt_count, 1)
+        self.assertIn("api down", job.delivery_error)
+        self.assertIsNone(job.delivery_started_at)
+        self.assertIsNone(job.delivery_finished_at)
+        self.assertIsNotNone(job.delivery_next_retry_at)
+        self.assertTrue(transport.sessions[0].closed)
+
+        schedule = Schedule.objects.get(schedule_type=Schedule.ONCE)
+        self.assertEqual(schedule.args, str(job.pk))
+        self.assertEqual(schedule.next_run, job.delivery_next_retry_at)
+
+    @override_settings(
+        TELEGRAM_DELIVERY_RETRY_BASE_SECONDS=1,
+        TELEGRAM_DELIVERY_RETRY_JITTER=0,
+    )
+    def test_retry_after_response_sets_the_minimum_retry_time(self):
+        transport = FakeTelegramTransport()
+        job = self._job([SendMessage(chat_id="123", text="output")])
+        transport.fail(
+            "sendMessage",
+            429,
+            "Too Many Requests: retry after 600",
+            parameters={"retry_after": 600},
+        )
+
+        before = timezone.now()
+        with transport.patch():
+            telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertGreaterEqual(
+            job.delivery_next_retry_at,
+            before + timedelta(seconds=600),
+        )
+
+    @override_settings(
+        TELEGRAM_DELIVERY_RETRY_BASE_SECONDS=1,
+        TELEGRAM_DELIVERY_RETRY_JITTER=0,
+    )
+    def test_retry_delivers_only_the_unconfirmed_operation(self):
+        transport = FakeTelegramTransport()
+        first = SendMessage(chat_id="123", text="first")
+        second = SendMessage(chat_id="123", text="second")
+        job = self._job([first, second], delivery_cursor=1)
+        transport.fail("sendMessage", 500, "api down")
+
+        with transport.patch():
+            telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 1)
+        Job.objects.filter(pk=job.pk).update(
+            delivery_next_retry_at=timezone.now() - timedelta(seconds=1)
+        )
+
+        transport.errors.pop("sendMessage")
+        with transport.patch():
+            telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(
+            [request.field("text") for request in transport.requests],
+            ["second", "second"],
+        )
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertEqual(job.delivery_attempt_count, 0)
+        self.assertIsNone(job.delivery_next_retry_at)
+        self.assertIsNone(job.delivery_error)
+        self.assertIsNotNone(job.delivery_finished_at)
 
     def test_buffered_attachment_is_restored_and_uploaded(self):
         transport = FakeTelegramTransport()
@@ -650,16 +744,16 @@ class DeliveryIntegrationTests(TestCase):
 
     def test_records_sdk_error_and_closes_session(self):
         transport = FakeTelegramTransport()
-        transport.fail("sendMessage", 500, "api down")
+        transport.fail("sendMessage", 400, "bad request")
         job = self._job([SendMessage(chat_id="123", text="output")])
 
         with transport.patch():
-            with self.assertRaisesRegex(TelegramServerError, "api down"):
+            with self.assertRaisesRegex(TelegramBadRequest, "bad request"):
                 telegram_deliver(job_pk=job.pk)
 
         job.refresh_from_db()
         self.assertEqual(job.delivery_cursor, 0)
-        self.assertIn("api down", job.delivery_error)
+        self.assertIn("bad request", job.delivery_error)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertTrue(transport.sessions[0].closed)
 

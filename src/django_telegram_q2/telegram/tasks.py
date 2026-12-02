@@ -1,7 +1,7 @@
 """Q2-callable task functions for the core pipeline."""
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from aiogram import Bot as TelegramBot
 from aiogram.exceptions import TelegramAPIError, TelegramConflictError
@@ -10,14 +10,18 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
+from django_q.models import Schedule
 
 from ..common.sanitize import sanitize_error
 from . import outputs
 from .intake import _flush_intake, accept_telegram_update
 from .models import Bot, IntakeBuffer, Job
+from .retry import DeliveryRetryPolicy, is_transient_error, retry_after_seconds
 from .sdk import run_bot
 
 logger = logging.getLogger(__name__)
+
+DELIVERY_TASK_FUNC = "django_telegram_q2.telegram.tasks.telegram_deliver"
 
 
 def _manage_webhook_for_bot(bot: Bot) -> bool:
@@ -259,20 +263,94 @@ def telegram_ingest() -> None:
 
 
 def _persist_delivery_cursor(job_pk: int, cursor: int) -> None:
-    """Persist confirmed delivery progress.
+    """Persist confirmed delivery progress and clear the retry state.
 
     Called from the coroutine through ``sync_to_async(thread_sensitive=True)``,
     which executes it in the Django thread so the synchronous ORM stays on the
     caller's connection and async safety is never disabled.
+
+    The attempt counter belongs to the operation at the cursor. Advancing past
+    a confirmed operation therefore resets the counter and any recorded error
+    in the same atomic update.
     """
+    now = timezone.now()
     Job.objects.filter(pk=job_pk).update(
         delivery_cursor=cursor,
-        updated_at=timezone.now(),
+        delivery_attempt_count=0,
+        delivery_next_retry_at=None,
+        delivery_error=None,
+        updated_at=now,
+    )
+
+
+def _schedule_delivery_retry(job_pk: int, run_at: datetime) -> None:
+    """Create a one-off Q2 schedule for the next delivery attempt."""
+    Schedule.objects.create(
+        func=DELIVERY_TASK_FUNC,
+        args=str(job_pk),
+        schedule_type=Schedule.ONCE,
+        next_run=run_at,
+        repeats=-1,
+    )
+
+
+def _schedule_transient_delivery_retry(
+    job: Job,
+    exc: Exception,
+    policy: DeliveryRetryPolicy,
+    attempt_count: int,
+) -> None:
+    """Persist retry state and schedule the next attempt for *job*.
+
+    ``attempt_count`` is the number of failed attempts including the current
+    one. The caller has already checked the retry budget.
+    """
+    now = timezone.now()
+    delay = policy.delay_seconds(attempt_count, retry_after_seconds(exc))
+    next_retry_at = now + timedelta(seconds=delay)
+
+    # The state update and the schedule row are committed together. A Q2
+    # scheduler cannot see the schedule before the transaction commits, so a
+    # rollback cannot leave a retry for a Job that was not updated.
+    with transaction.atomic():
+        Job.objects.filter(pk=job.pk).update(
+            delivery_attempt_count=attempt_count,
+            delivery_error=sanitize_error(str(exc)),
+            delivery_next_retry_at=next_retry_at,
+            delivery_started_at=None,
+            updated_at=now,
+        )
+        _schedule_delivery_retry(job.pk, next_retry_at)
+
+    logger.warning(
+        "Delivery: job %d attempt %d failed, retrying in %.1fs: %s",
+        job.pk,
+        attempt_count,
+        delay,
+        exc,
+    )
+
+
+def _record_terminal_delivery_failure(job: Job, exc: Exception) -> None:
+    """Persist a permanent failure without scheduling a retry.
+
+    The cursor and the attempt counter are preserved, so a manual retry resumes
+    exactly where delivery stopped and the consumed retry budget stays visible.
+    """
+    now = timezone.now()
+    Job.objects.filter(pk=job.pk).update(
+        delivery_error=sanitize_error(str(exc)),
+        delivery_finished_at=now,
+        delivery_next_retry_at=None,
+        updated_at=now,
     )
 
 
 def telegram_deliver(job_pk: int | None = None) -> None:
     """Deliver a completed Job response to Telegram (signal or poll-driven)."""
+    # Invalid retry settings must fail before a Job is claimed, instead of
+    # silently disabling retries or corrupting the claim on the failure path.
+    policy = DeliveryRetryPolicy.from_settings()
     with transaction.atomic():
         if job_pk is not None:
             try:
@@ -372,25 +450,28 @@ def telegram_deliver(job_pk: int | None = None) -> None:
                         await persist_cursor(job.pk, cursor + offset + 1)
 
                 run_bot(token, _deliver)
-        job.delivery_finished_at = timezone.now()
-        logger.info("Delivery: job %d completed", job.pk)
     except Exception as exc:
+        attempt_count = job.delivery_attempt_count + 1
+        if is_transient_error(exc) and policy.should_retry(attempt_count):
+            _schedule_transient_delivery_retry(job, exc, policy, attempt_count)
+            # Handled: returning normally prevents the Q2 broker from
+            # re-enqueueing the task immediately. The ONCE schedule owns the
+            # next attempt.
+            return
         logger.error(
             "Delivery: job %d failed: %s", job.pk, exc, exc_info=settings.DEBUG
         )
-        job.delivery_error = sanitize_error(str(exc))
-        job.delivery_finished_at = timezone.now()
-        job.save(
-            update_fields=[
-                "delivery_error",
-                "delivery_finished_at",
-                "updated_at",
-            ]
-        )
+        _record_terminal_delivery_failure(job, exc)
         raise
 
-    job.delivery_error = None
-    job.save(update_fields=["delivery_finished_at", "delivery_error", "updated_at"])
+    Job.objects.filter(pk=job.pk).update(
+        delivery_finished_at=timezone.now(),
+        delivery_error=None,
+        delivery_attempt_count=0,
+        delivery_next_retry_at=None,
+        updated_at=timezone.now(),
+    )
+    logger.info("Delivery: job %d completed", job.pk)
 
 
 def _flush_due_buffer(buffer_pk: int) -> None:

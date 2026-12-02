@@ -92,16 +92,26 @@ def serialize_methods(
 
 
 def _persist_result(job: Job, serialized: list[dict[str, Any]]) -> None:
-    """Persist the method payload list and mark processing finished."""
+    """Persist the method payload list and mark processing finished.
+
+    A new result starts a new delivery sequence, so the previous cursor, retry
+    budget, and delivery error are cleared in the same update.
+    """
     job.raw_output = serialized
     job.processing_error = None
     job.delivery_cursor = 0
+    job.delivery_attempt_count = 0
+    job.delivery_next_retry_at = None
+    job.delivery_error = None
     job.processing_finished_at = timezone.now()
     job.save(
         update_fields=[
             "raw_output",
             "processing_error",
             "delivery_cursor",
+            "delivery_attempt_count",
+            "delivery_next_retry_at",
+            "delivery_error",
             "processing_finished_at",
             "updated_at",
         ]
@@ -202,17 +212,27 @@ def store_result(
 
 
 def store_error(job: Job, error: str) -> None:
-    """Clear any previous output and persist a processing error."""
+    """Clear any previous output and persist a processing error.
+
+    The error replaces the delivery target, so the delivery cursor, retry
+    budget, and previous delivery error are cleared with the old output.
+    """
     with transaction.atomic():
         job.attachments.all().delete()
         job.raw_output = None
         job.delivery_cursor = 0
+        job.delivery_attempt_count = 0
+        job.delivery_next_retry_at = None
+        job.delivery_error = None
         job.processing_error = sanitize_error(error)
         job.processing_finished_at = timezone.now()
         job.save(
             update_fields=[
                 "raw_output",
                 "delivery_cursor",
+                "delivery_attempt_count",
+                "delivery_next_retry_at",
+                "delivery_error",
                 "processing_error",
                 "processing_finished_at",
                 "updated_at",

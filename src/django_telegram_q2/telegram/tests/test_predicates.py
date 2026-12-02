@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 
 from django.test import TestCase
@@ -137,3 +137,78 @@ class DerivedJobStatesTests(TestCase):
 
     def test_failed_state(self):
         self.assert_state(self.failed, False, False, False, True)
+
+
+class DeliveryRetryReadinessTests(TestCase):
+    """Scheduled retries gate every delivery selection path."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.now = datetime.now(dt_timezone.utc)
+        cls.bot = Bot.objects.create(
+            name="retry-bot",
+            telegram_api_token="tok",
+        )
+
+    def job(self, **overrides) -> Job:
+        values = {
+            "bot": self.bot,
+            "reply_target": "1",
+            "raw_input": [],
+            "raw_output": [],
+            "processing_started_at": self.now,
+            "processing_finished_at": self.now,
+        }
+        values.update(overrides)
+        return Job.objects.create(**values)
+
+    def test_job_without_retry_time_is_ready(self):
+        job = self.job()
+
+        self.assertIn(job, Job.objects.ready_for_delivery(at=self.now))
+
+    def test_job_with_past_retry_time_is_ready(self):
+        job = self.job(
+            delivery_next_retry_at=self.now - timedelta(seconds=1),
+            delivery_error="temporary",
+        )
+
+        self.assertIn(job, Job.objects.ready_for_delivery(at=self.now))
+
+    def test_job_with_future_retry_time_is_not_ready(self):
+        job = self.job(
+            delivery_next_retry_at=self.now + timedelta(seconds=30),
+            delivery_error="temporary",
+        )
+
+        self.assertNotIn(job, Job.objects.ready_for_delivery(at=self.now))
+
+    def test_error_delivery_respects_retry_time(self):
+        job = self.job(
+            raw_output=None,
+            processing_error="handler failed",
+            delivery_next_retry_at=self.now + timedelta(seconds=30),
+        )
+
+        self.assertNotIn(job, Job.objects.ready_for_delivery(at=self.now))
+
+    def test_stale_delivery_includes_claim_with_previous_error(self):
+        job = self.job(
+            delivery_started_at=self.now - timedelta(minutes=10),
+            delivery_error="previous transient failure",
+        )
+
+        stale = Job.objects.stale_delivery(self.now - timedelta(minutes=5))
+
+        self.assertIn(job, stale)
+
+    def test_stale_delivery_excludes_finished_delivery(self):
+        job = self.job(
+            delivery_started_at=self.now - timedelta(minutes=10),
+            delivery_finished_at=self.now,
+            delivery_error="previous transient failure",
+        )
+
+        stale = Job.objects.stale_delivery(self.now - timedelta(minutes=5))
+
+        self.assertNotIn(job, stale)
