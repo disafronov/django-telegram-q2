@@ -4,8 +4,12 @@ from aiogram.types import Update
 from django.db import IntegrityError
 from django.test import TestCase
 
-from ..intake import accept_telegram_message, accept_telegram_update
-from ..models import Bot, IntakeBuffer, TelegramUpdateReceipt
+from ..intake import (
+    BUFFER_CREATE_ATTEMPTS,
+    accept_telegram_message,
+    accept_telegram_update,
+)
+from ..models import Bot, IntakeBuffer, Job, TelegramUpdateReceipt
 
 
 def message_update(
@@ -16,8 +20,9 @@ def message_update(
     message_id: int | None = None,
     date: int = 1700000000,
     text: str = "hello",
+    entities: list[dict] | None = None,
 ) -> Update:
-    """Build a text update with an optional sender."""
+    """Build a text update with an optional sender and entities."""
     message: dict = {
         "message_id": message_id if message_id is not None else update_id,
         "date": date,
@@ -30,7 +35,64 @@ def message_update(
             "is_bot": False,
             "first_name": "User",
         }
+    if entities is not None:
+        message["entities"] = entities
     return Update.model_validate({"update_id": update_id, "message": message})
+
+
+def command_update(
+    update_id: int,
+    *,
+    text: str = "/start",
+    chat_id: int = 42,
+    user_id: int = 7,
+    message_id: int | None = None,
+    date: int = 1700000000,
+) -> Update:
+    """Build a command update whose leading token carries the entity."""
+    token = text.split(" ", 1)[0]
+    return message_update(
+        update_id,
+        chat_id=chat_id,
+        user_id=user_id,
+        message_id=message_id,
+        date=date,
+        text=text,
+        entities=[{"type": "bot_command", "offset": 0, "length": len(token)}],
+    )
+
+
+def callback_update(
+    update_id: int,
+    *,
+    data: str = "payload",
+    chat_id: int = -100,
+    user_id: int = 9,
+    message_id: int = 5,
+    inaccessible: bool = False,
+    inline: bool = False,
+) -> Update:
+    """Build a callback query update carrying a chat message."""
+    query: dict = {
+        "id": f"callback-{update_id}",
+        "from": {"id": user_id, "is_bot": False, "first_name": "Bob"},
+        "chat_instance": "chat-instance",
+        "data": data,
+    }
+    if inline:
+        query["inline_message_id"] = "inline-1"
+    else:
+        query["message"] = {
+            "chat": {"id": chat_id, "type": "supergroup"},
+            "message_id": message_id,
+            "date": 0 if inaccessible else 1700000000,
+        }
+    return Update.model_validate({"update_id": update_id, "callback_query": query})
+
+
+def update_texts(payloads: list[dict]) -> list[str]:
+    """Return the message texts of stored payloads, in order."""
+    return [Update.model_validate(item).message.text for item in payloads]
 
 
 class TelegramUpdateIntakeTests(TestCase):
@@ -39,6 +101,7 @@ class TelegramUpdateIntakeTests(TestCase):
         cls.bot = Bot.objects.create(
             name="intake-bot",
             telegram_api_token="telegram-token",
+            telegram_usernames=["IntakeBot", "AltIntakeBot"],
         )
 
     def test_receipt_rolls_back_when_buffer_intake_fails(self):
@@ -71,6 +134,18 @@ class TelegramUpdateIntakeTests(TestCase):
             accept_telegram_message(self.bot, update.message, update)
         assert update.message is not None
 
+    def test_refuses_every_event_until_the_identity_is_known(self):
+        self.bot.telegram_usernames = []
+        self.bot.save()
+
+        self.assertFalse(accept_telegram_update(self.bot, message_update(100)))
+        self.assertFalse(accept_telegram_update(self.bot, command_update(101)))
+        self.assertFalse(accept_telegram_update(self.bot, callback_update(102)))
+
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+        self.assertFalse(IntakeBuffer.objects.exists())
+        self.assertFalse(Job.objects.exists())
+
     def test_separates_users_of_one_group_chat(self):
         accept_telegram_update(self.bot, message_update(100, user_id=1))
         accept_telegram_update(self.bot, message_update(101, user_id=2))
@@ -102,6 +177,16 @@ class TelegramUpdateIntakeTests(TestCase):
         )
         self.assertEqual(buffer.last_message_ts, 1700000005)
 
+
+class ConcurrentBufferCreationTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(
+            name="concurrent-bot",
+            telegram_api_token="telegram-token",
+            telegram_usernames=["IntakeBot"],
+        )
+
     def test_concurrent_creation_appends_to_the_winning_buffer(self):
         accept_telegram_update(self.bot, message_update(100))
         winner = IntakeBuffer.objects.get()
@@ -129,20 +214,231 @@ class TelegramUpdateIntakeTests(TestCase):
             [100, 101],
         )
 
-    def test_concurrent_creation_reraises_when_no_buffer_appears(self):
+    def test_a_flushed_winning_buffer_is_retried(self):
+        # The winning transaction created and immediately flushed its buffer
+        # (a direct event), so no open buffer exists when the loser re-reads.
+        # The loser must create its own buffer instead of failing the event.
+        update = message_update(100)
+        create = IntakeBuffer.objects.create
+        calls = {"count": 0}
+
+        def create_after_conflict(**kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise IntegrityError("duplicate open buffer")
+            return create(**kwargs)
+
+        with (
+            patch(
+                "django_telegram_q2.telegram.intake._lock_open_buffer",
+                return_value=None,
+            ),
+            patch(
+                "django_telegram_q2.telegram.intake.IntakeBuffer.objects.create",
+                side_effect=create_after_conflict,
+            ),
+        ):
+            buffer = accept_telegram_message(self.bot, update.message, update)
+
+        self.assertEqual(IntakeBuffer.objects.count(), 1)
+        self.assertEqual(buffer.pk, IntakeBuffer.objects.get().pk)
+
+    def test_reraises_when_no_buffer_appears(self):
         update = message_update(100)
 
         with (
             patch(
                 "django_telegram_q2.telegram.intake._lock_open_buffer",
-                side_effect=[None, None],
+                return_value=None,
             ),
             patch(
                 "django_telegram_q2.telegram.intake.IntakeBuffer.objects.create",
                 side_effect=IntegrityError("duplicate open buffer"),
-            ),
+            ) as create,
         ):
             with self.assertRaises(IntegrityError):
                 accept_telegram_message(self.bot, update.message, update)
 
+        self.assertEqual(create.call_count, BUFFER_CREATE_ATTEMPTS)
         self.assertFalse(IntakeBuffer.objects.exists())
+
+
+class CommandIntakeTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(
+            name="command-bot",
+            telegram_api_token="telegram-token",
+            telegram_usernames=["CommandBot", "AltCommandBot"],
+        )
+
+    def test_command_is_not_debounced(self):
+        self.assertTrue(accept_telegram_update(self.bot, command_update(100)))
+
+        job = Job.objects.get()
+        self.assertEqual(len(job.raw_input), 1)
+        self.assertEqual(
+            Update.model_validate(job.raw_input[0]).message.text,
+            "/start",
+        )
+        self.assertEqual((job.chat_id, job.user_id, job.message_id), (42, 7, 100))
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True))
+
+    def test_command_flushes_the_open_buffer_first(self):
+        accept_telegram_update(self.bot, message_update(100, text="first"))
+        accept_telegram_update(self.bot, message_update(101, text="second"))
+        accept_telegram_update(self.bot, command_update(102, text="/start now"))
+
+        first, second = Job.objects.order_by("created_at", "id")
+        self.assertEqual(update_texts(first.raw_input), ["first", "second"])
+        self.assertEqual(
+            [Update.model_validate(item).message.text for item in second.raw_input],
+            ["/start now"],
+        )
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True))
+
+    def test_message_after_a_command_starts_a_new_buffer(self):
+        accept_telegram_update(self.bot, message_update(100, text="before"))
+        accept_telegram_update(self.bot, command_update(101))
+        accept_telegram_update(self.bot, message_update(102, text="after"))
+
+        jobs = list(Job.objects.order_by("created_at", "id"))
+        self.assertEqual(
+            [update_texts(job.raw_input) for job in jobs],
+            [["before"], ["/start"]],
+        )
+        # The message after the command starts a fresh buffer.
+        buffer = IntakeBuffer.objects.get(flushed_at__isnull=True)
+        self.assertEqual(update_texts(buffer.updates), ["after"])
+
+    def test_command_for_another_bot_is_ignored(self):
+        self.assertFalse(
+            accept_telegram_update(self.bot, command_update(100, text="/start@Other"))
+        )
+
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+        self.assertFalse(IntakeBuffer.objects.exists())
+        self.assertFalse(Job.objects.exists())
+
+    def test_command_with_a_known_username_is_accepted(self):
+        self.assertTrue(
+            accept_telegram_update(
+                self.bot,
+                command_update(100, text="/start@altcommandbot arg"),
+            )
+        )
+
+        job = Job.objects.get()
+        self.assertEqual(
+            Update.model_validate(job.raw_input[0]).message.text,
+            "/start@altcommandbot arg",
+        )
+
+    def test_command_entity_at_a_non_zero_offset_is_buffered(self):
+        update = message_update(
+            100,
+            text="please /start",
+            entities=[{"type": "bot_command", "offset": 7, "length": 6}],
+        )
+
+        self.assertTrue(accept_telegram_update(self.bot, update))
+
+        self.assertFalse(Job.objects.exists())
+        self.assertEqual(
+            update_texts(IntakeBuffer.objects.get().updates),
+            ["please /start"],
+        )
+
+    def test_slash_text_without_an_entity_is_buffered(self):
+        self.assertTrue(
+            accept_telegram_update(self.bot, message_update(100, text="/x"))
+        )
+
+        self.assertFalse(Job.objects.exists())
+        buffer = IntakeBuffer.objects.get()
+        self.assertEqual(update_texts(buffer.updates), ["/x"])
+
+    def test_repeated_command_is_accepted_only_once(self):
+        update = command_update(100)
+
+        self.assertTrue(accept_telegram_update(self.bot, update))
+        self.assertFalse(accept_telegram_update(self.bot, update))
+
+        self.assertEqual(Job.objects.count(), 1)
+        self.assertEqual(TelegramUpdateReceipt.objects.count(), 1)
+
+
+class CallbackQueryIntakeTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(
+            name="callback-bot",
+            telegram_api_token="telegram-token",
+            telegram_usernames=["CallbackBot"],
+        )
+
+    def test_callback_query_creates_a_job_for_the_pressing_user(self):
+        self.assertTrue(accept_telegram_update(self.bot, callback_update(100)))
+
+        job = Job.objects.get()
+        self.assertEqual((job.chat_id, job.user_id, job.message_id), (-100, 9, 5))
+        stored = Update.model_validate(job.raw_input[0])
+        self.assertEqual(stored.callback_query.data, "payload")
+        self.assertEqual(len(job.raw_input), 1)
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True))
+
+    def test_inaccessible_message_still_identifies_the_subscriber(self):
+        self.assertTrue(
+            accept_telegram_update(self.bot, callback_update(100, inaccessible=True))
+        )
+
+        job = Job.objects.get()
+        self.assertEqual((job.chat_id, job.user_id, job.message_id), (-100, 9, 5))
+
+    def test_callback_query_flushes_the_open_buffer_first(self):
+        accept_telegram_update(self.bot, message_update(100, user_id=9, text="draft"))
+        accept_telegram_update(self.bot, callback_update(101, chat_id=42, user_id=9))
+
+        first, second = Job.objects.order_by("created_at", "id")
+        self.assertEqual(update_texts(first.raw_input), ["draft"])
+        self.assertIsNotNone(Update.model_validate(second.raw_input[0]).callback_query)
+
+    def test_mixed_events_keep_the_subscriber_order(self):
+        accept_telegram_update(self.bot, message_update(100, user_id=9, text="A"))
+        accept_telegram_update(self.bot, message_update(101, user_id=9, text="B"))
+        accept_telegram_update(self.bot, command_update(102, user_id=9, text="/start"))
+        accept_telegram_update(self.bot, message_update(103, user_id=9, text="C"))
+        accept_telegram_update(self.bot, callback_update(104, chat_id=42, user_id=9))
+
+        jobs = list(Job.objects.order_by("created_at", "id"))
+        self.assertEqual(len(jobs), 4)
+        self.assertEqual(update_texts(jobs[0].raw_input), ["A", "B"])
+        self.assertEqual(update_texts(jobs[1].raw_input), ["/start"])
+        self.assertEqual(update_texts(jobs[2].raw_input), ["C"])
+        self.assertIsNotNone(Update.model_validate(jobs[3].raw_input[0]).callback_query)
+
+    def test_events_of_different_subscribers_do_not_mix(self):
+        accept_telegram_update(self.bot, message_update(100, user_id=9, text="mine"))
+        accept_telegram_update(self.bot, command_update(101, user_id=10))
+        accept_telegram_update(self.bot, callback_update(102, user_id=11))
+
+        jobs = Job.objects.order_by("created_at", "id")
+        self.assertEqual([job.user_id for job in jobs], [10, 11])
+        buffer = IntakeBuffer.objects.get(flushed_at__isnull=True)
+        self.assertEqual(buffer.user_id, 9)
+        self.assertEqual(update_texts(buffer.updates), ["mine"])
+
+    def test_repeated_callback_query_is_accepted_only_once(self):
+        update = callback_update(100)
+
+        self.assertTrue(accept_telegram_update(self.bot, update))
+        self.assertFalse(accept_telegram_update(self.bot, update))
+
+        self.assertEqual(Job.objects.count(), 1)
+
+    def test_inline_only_callback_query_is_ignored(self):
+        update = callback_update(100, inline=True)
+
+        self.assertFalse(accept_telegram_update(self.bot, update))
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+        self.assertFalse(Job.objects.exists())

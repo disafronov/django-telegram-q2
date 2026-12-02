@@ -16,6 +16,7 @@ class WebhookViewTests(TestCase):
         cls.bot = Bot.objects.create(
             name="webhook-bot",
             telegram_api_token=cls.raw_token,
+            telegram_usernames=["WebhookBot"],
         )
 
     def _url(self) -> str:
@@ -44,6 +45,7 @@ class WebhookViewTests(TestCase):
         message_id: int = 10,
         date: int = 1700000000,
         text: str | None = None,
+        entities: list[dict] | None = None,
     ) -> dict:
         message = {
             "message_id": message_id,
@@ -53,7 +55,30 @@ class WebhookViewTests(TestCase):
         }
         if text is not None:
             message["text"] = text
+        if entities is not None:
+            message["entities"] = entities
         return message
+
+    @staticmethod
+    def _callback(
+        *,
+        chat_id: int = 1,
+        message_id: int = 10,
+        user_id: int = 7,
+        data: str = "payload",
+        inaccessible: bool = False,
+    ) -> dict:
+        return {
+            "id": "callback-1",
+            "from": {"id": user_id, "is_bot": False, "first_name": "Alice"},
+            "chat_instance": "chat-instance",
+            "data": data,
+            "message": {
+                "chat": {"id": chat_id, "type": "private"},
+                "message_id": message_id,
+                "date": 0 if inaccessible else 1700000000,
+            },
+        }
 
     @staticmethod
     def _restored(payloads: list[dict]) -> list[Update]:
@@ -88,9 +113,77 @@ class WebhookViewTests(TestCase):
         response = self._post({"message": self._message()})
         self.assertEqual(response.status_code, 200)
 
-    def test_skips_command_message(self):
-        response = self._post({"message": self._message(text="/start")})
+    def test_accepts_command_message(self):
+        response = self._post(
+            {
+                "message": self._message(
+                    text="/start now",
+                    entities=[{"type": "bot_command", "offset": 0, "length": 6}],
+                )
+            }
+        )
+
         self.assertEqual(response.status_code, 200)
+        job = Job.objects.get()
+        restored = self._restored(job.raw_input)
+        self.assertEqual(restored[0].message.text, "/start now")
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True).exists())
+
+    def test_accepts_callback_query(self):
+        response = self._post({"update_id": 5, "callback_query": self._callback()})
+
+        self.assertEqual(response.status_code, 200)
+        job = Job.objects.get()
+        restored = self._restored(job.raw_input)
+        self.assertEqual(restored[0].callback_query.data, "payload")
+        self.assertEqual((job.chat_id, job.user_id, job.message_id), (1, 7, 10))
+
+    def test_accepts_callback_query_with_inaccessible_message(self):
+        response = self._post(
+            {
+                "update_id": 5,
+                "callback_query": self._callback(inaccessible=True),
+            }
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(Job.objects.exists())
+
+    def test_skips_inline_only_callback_query(self):
+        callback = self._callback()
+        del callback["message"]
+        callback["inline_message_id"] = "inline-1"
+
+        response = self._post({"update_id": 5, "callback_query": callback})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(Job.objects.exists())
+        self.assertFalse(IntakeBuffer.objects.exists())
+
+    def test_skips_command_for_another_bot(self):
+        response = self._post(
+            {
+                "message": self._message(
+                    text="/start@OtherBot",
+                    entities=[{"type": "bot_command", "offset": 0, "length": 14}],
+                )
+            }
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(Job.objects.exists())
+        self.assertFalse(IntakeBuffer.objects.exists())
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+
+    def test_returns_503_until_the_bot_identity_is_known(self):
+        self.bot.telegram_usernames = []
+        self.bot.save()
+
+        response = self._post({"message": self._message(text="hello")})
+
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(IntakeBuffer.objects.exists())
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
 
     def test_skips_blank_text(self):
         response = self._post({"message": self._message(text="   ")})

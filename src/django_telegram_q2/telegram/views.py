@@ -1,4 +1,4 @@
-"""Webhook views for bot message ingestion."""
+"""Webhook views for bot update ingestion."""
 
 import json
 import logging
@@ -10,7 +10,7 @@ from django.views.decorators.http import require_POST
 
 from .intake import accept_telegram_update
 from .models import Bot
-from .updates import extract_message
+from .updates import extract_event
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ def webhook(request: HttpRequest) -> HttpResponse:
     except ValueError:
         return HttpResponse("ok")
 
-    if extract_message(update) is None:
+    if extract_event(update) is None:
         return HttpResponse("ok")
 
     secret = request.META.get(_SECRET_TOKEN_HEADER)
@@ -47,6 +47,14 @@ def webhook(request: HttpRequest) -> HttpResponse:
     if bot is None:
         logger.info("Webhook: unverified request")
         return HttpResponse("not found", status=404)
+
+    if not bot.telegram_usernames:
+        # Nothing is ingested before the bot identity is known: commands could
+        # not be matched, and a replaced token must not process events under a
+        # stale identity. A retryable status makes Telegram deliver the update
+        # again after telegram_setup stored the new identity.
+        logger.info("Webhook: bot %d has no Telegram identity yet", bot.pk)
+        return HttpResponse("identity unavailable", status=503)
 
     accept_telegram_update(bot, update)
 
