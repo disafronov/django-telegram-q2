@@ -9,7 +9,13 @@ from ..intake import (
     accept_telegram_message,
     accept_telegram_update,
 )
-from ..models import Bot, IntakeBuffer, Job, TelegramUpdateReceipt
+from ..models import (
+    Bot,
+    IntakeBuffer,
+    Job,
+    TelegramUpdateReceipt,
+    generate_webhook_secret,
+)
 
 
 def message_update(
@@ -117,13 +123,16 @@ class TelegramUpdateIntakeTests(TestCase):
         self.assertFalse(TelegramUpdateReceipt.objects.exists())
 
     def test_ignores_unsupported_update(self):
-        self.assertFalse(accept_telegram_update(self.bot, Update(update_id=100)))
+        self.assertEqual(
+            accept_telegram_update(self.bot, Update(update_id=100)),
+            "ignored",
+        )
         self.assertFalse(TelegramUpdateReceipt.objects.exists())
 
     def test_ignores_message_without_sender(self):
         update = message_update(100, user_id=None)
 
-        self.assertFalse(accept_telegram_update(self.bot, update))
+        self.assertEqual(accept_telegram_update(self.bot, update), "ignored")
         self.assertFalse(TelegramUpdateReceipt.objects.exists())
         self.assertFalse(IntakeBuffer.objects.exists())
 
@@ -138,9 +147,18 @@ class TelegramUpdateIntakeTests(TestCase):
         self.bot.telegram_usernames = []
         self.bot.save()
 
-        self.assertFalse(accept_telegram_update(self.bot, message_update(100)))
-        self.assertFalse(accept_telegram_update(self.bot, command_update(101)))
-        self.assertFalse(accept_telegram_update(self.bot, callback_update(102)))
+        self.assertEqual(
+            accept_telegram_update(self.bot, message_update(100)),
+            "unavailable",
+        )
+        self.assertEqual(
+            accept_telegram_update(self.bot, command_update(101)),
+            "unavailable",
+        )
+        self.assertEqual(
+            accept_telegram_update(self.bot, callback_update(102)),
+            "unavailable",
+        )
 
         self.assertFalse(TelegramUpdateReceipt.objects.exists())
         self.assertFalse(IntakeBuffer.objects.exists())
@@ -273,7 +291,10 @@ class CommandIntakeTests(TestCase):
         )
 
     def test_command_is_not_debounced(self):
-        self.assertTrue(accept_telegram_update(self.bot, command_update(100)))
+        self.assertEqual(
+            accept_telegram_update(self.bot, command_update(100)),
+            "accepted",
+        )
 
         job = Job.objects.get()
         self.assertEqual(len(job.raw_input), 1)
@@ -312,8 +333,9 @@ class CommandIntakeTests(TestCase):
         self.assertEqual(update_texts(buffer.updates), ["after"])
 
     def test_command_for_another_bot_is_ignored(self):
-        self.assertFalse(
-            accept_telegram_update(self.bot, command_update(100, text="/start@Other"))
+        self.assertEqual(
+            accept_telegram_update(self.bot, command_update(100, text="/start@Other")),
+            "ignored",
         )
 
         self.assertFalse(TelegramUpdateReceipt.objects.exists())
@@ -341,7 +363,7 @@ class CommandIntakeTests(TestCase):
             entities=[{"type": "bot_command", "offset": 7, "length": 6}],
         )
 
-        self.assertTrue(accept_telegram_update(self.bot, update))
+        self.assertEqual(accept_telegram_update(self.bot, update), "accepted")
 
         self.assertFalse(Job.objects.exists())
         self.assertEqual(
@@ -350,8 +372,9 @@ class CommandIntakeTests(TestCase):
         )
 
     def test_slash_text_without_an_entity_is_buffered(self):
-        self.assertTrue(
-            accept_telegram_update(self.bot, message_update(100, text="/x"))
+        self.assertEqual(
+            accept_telegram_update(self.bot, message_update(100, text="/x")),
+            "accepted",
         )
 
         self.assertFalse(Job.objects.exists())
@@ -361,8 +384,8 @@ class CommandIntakeTests(TestCase):
     def test_repeated_command_is_accepted_only_once(self):
         update = command_update(100)
 
-        self.assertTrue(accept_telegram_update(self.bot, update))
-        self.assertFalse(accept_telegram_update(self.bot, update))
+        self.assertEqual(accept_telegram_update(self.bot, update), "accepted")
+        self.assertEqual(accept_telegram_update(self.bot, update), "duplicate")
 
         self.assertEqual(Job.objects.count(), 1)
         self.assertEqual(TelegramUpdateReceipt.objects.count(), 1)
@@ -378,7 +401,10 @@ class CallbackQueryIntakeTests(TestCase):
         )
 
     def test_callback_query_creates_a_job_for_the_pressing_user(self):
-        self.assertTrue(accept_telegram_update(self.bot, callback_update(100)))
+        self.assertEqual(
+            accept_telegram_update(self.bot, callback_update(100)),
+            "accepted",
+        )
 
         job = Job.objects.get()
         self.assertEqual((job.chat_id, job.user_id, job.message_id), (-100, 9, 5))
@@ -431,14 +457,110 @@ class CallbackQueryIntakeTests(TestCase):
     def test_repeated_callback_query_is_accepted_only_once(self):
         update = callback_update(100)
 
-        self.assertTrue(accept_telegram_update(self.bot, update))
-        self.assertFalse(accept_telegram_update(self.bot, update))
+        self.assertEqual(accept_telegram_update(self.bot, update), "accepted")
+        self.assertEqual(accept_telegram_update(self.bot, update), "duplicate")
 
         self.assertEqual(Job.objects.count(), 1)
 
     def test_inline_only_callback_query_is_ignored(self):
         update = callback_update(100, inline=True)
 
-        self.assertFalse(accept_telegram_update(self.bot, update))
+        self.assertEqual(accept_telegram_update(self.bot, update), "ignored")
         self.assertFalse(TelegramUpdateReceipt.objects.exists())
         self.assertFalse(Job.objects.exists())
+
+
+class StaleBotInstanceTests(TestCase):
+    """Intake decides on the current Bot row, never on a caller's instance."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="stale-bot",
+            telegram_api_token="telegram-token",
+            telegram_usernames=["StaleBot"],
+        )
+
+    def stale(self) -> Bot:
+        """Return an instance that still holds a usable identity."""
+        instance = Bot.objects.get(pk=self.bot.pk)
+        self.assertEqual(instance.telegram_usernames, ["StaleBot"])
+        return instance
+
+    def test_identity_invalidated_after_the_read_is_refused(self):
+        stale = self.stale()
+        Bot.objects.filter(pk=self.bot.pk).update(telegram_usernames=[])
+
+        self.assertEqual(
+            accept_telegram_update(stale, message_update(100)),
+            "unavailable",
+        )
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+        self.assertFalse(IntakeBuffer.objects.exists())
+
+    def test_token_change_after_the_read_is_refused(self):
+        stale = self.stale()
+        self.bot.telegram_api_token = "654321:NEW-TOKEN"
+        self.bot.save()
+
+        self.assertEqual(
+            accept_telegram_update(stale, command_update(100)),
+            "unavailable",
+        )
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+        self.assertFalse(Job.objects.exists())
+
+    def test_disabled_bot_after_the_read_is_refused(self):
+        stale = self.stale()
+        Bot.objects.filter(pk=self.bot.pk).update(enabled=False)
+
+        self.assertEqual(
+            accept_telegram_update(stale, message_update(100)),
+            "unavailable",
+        )
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+
+    def test_rotated_webhook_secret_is_refused(self):
+        stale = self.stale()
+        stale_secret = stale.webhook_secret
+        Bot.objects.filter(pk=self.bot.pk).update(
+            webhook_secret=generate_webhook_secret()
+        )
+
+        self.assertEqual(
+            accept_telegram_update(
+                stale,
+                message_update(100),
+                webhook_secret=stale_secret,
+            ),
+            "unavailable",
+        )
+        self.assertFalse(TelegramUpdateReceipt.objects.exists())
+
+    def test_intake_does_not_lock_the_shared_bot_row(self):
+        stale = self.stale()
+
+        with patch.object(
+            Bot.objects,
+            "select_for_update",
+            side_effect=AssertionError("the Bot row must not be locked"),
+        ):
+            result = accept_telegram_update(
+                stale,
+                message_update(100),
+                webhook_secret=stale.webhook_secret,
+            )
+
+        self.assertEqual(result, "accepted")
+
+    def test_current_webhook_secret_is_accepted(self):
+        stale = self.stale()
+
+        self.assertEqual(
+            accept_telegram_update(
+                stale,
+                message_update(100),
+                webhook_secret=stale.webhook_secret,
+            ),
+            "accepted",
+        )
+        self.assertTrue(TelegramUpdateReceipt.objects.exists())

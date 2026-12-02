@@ -778,10 +778,19 @@ follow the normal `Job` lifecycle (including any project-specific cleanup).
   long-polling. After `WEBHOOK_COOLDOWN_SECONDS` it retries webhook
   registration.
 - `telegram_ingest` polls only for bots whose identity is known; it fetches a
-  missing identity first and skips the bot when `getMe` fails.
-- The view rejects any request without a matching secret header with `404`. A
-  verified bot whose identity is not known yet answers `503`, which makes
-  Telegram redeliver the update after `telegram_setup` stored the identity.
+  missing identity first and skips the bot when `getMe` fails. Updates fetched
+  by a long poll are accepted only if, at commit time, the bot is still
+  enabled, still uses the token the request was made with, and still has an
+  identity. Otherwise the batch is dropped and the offset is not advanced, so
+  nothing is accepted under a token that changed while the request was in
+  flight. The Bot row is not locked while `getUpdates` runs.
+- The view rejects any request without a matching secret header with `404`. The
+  intake re-reads the Bot row inside its own transaction and re-checks the
+  secret, the enabled flag, and the identity, so a stale instance cannot accept
+  an event after a token change or an identity invalidation. When the current
+  state does not authorize the event, the view answers `503`, which makes
+  Telegram redeliver it after `telegram_setup` stored the current identity,
+  instead of confirming and losing the update.
 
 ## Settings reference
 

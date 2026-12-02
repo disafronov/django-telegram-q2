@@ -11,16 +11,22 @@ from typing import Any
 from unittest import skipUnless
 from unittest.mock import MagicMock, patch
 
+from aiogram.types import BotFullInfo, WebhookInfo
 from django.contrib.admin.sites import AdminSite
 from django.db import connection, transaction
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 
 from .. import admin as admin_module
 from ..admin import JobAdmin
 from ..intake import _flush_intake, _lock_subscriber_tail, accept_telegram_update
 from ..models import Bot, IntakeBuffer, Job
-from ..tasks import telegram_deliver
+from ..tasks import (
+    _manage_webhook_for_bot,
+    refresh_bot_identity,
+    telegram_deliver,
+    telegram_ingest,
+)
 from ..worker import Worker
 
 
@@ -719,7 +725,7 @@ class ConcurrentIntakeTests(TransactionTestCase):
         contender.join(10)
 
         self.assertEqual(errors, [])
-        self.assertEqual(accepted, {"value": True})
+        self.assertEqual(accepted, {"value": "accepted"})
         self.assertEqual(
             job_event_kinds(),
             [["first"], ["/start"]],
@@ -758,7 +764,7 @@ class ConcurrentIntakeTests(TransactionTestCase):
         contender.join(10)
 
         self.assertEqual(errors, [])
-        self.assertEqual(accepted, {"value": True})
+        self.assertEqual(accepted, {"value": "accepted"})
         self.assertEqual(
             job_event_kinds(),
             [["first"], ["callback_query"]],
@@ -838,7 +844,7 @@ class ConcurrentIntakeTests(TransactionTestCase):
         contender.join(10)
 
         self.assertEqual(errors, [])
-        self.assertEqual(accepted, {"value": True})
+        self.assertEqual(accepted, {"value": "accepted"})
         self.assertEqual(
             job_event_kinds(),
             [["first"], ["/start"]],
@@ -907,8 +913,181 @@ class ConcurrentIntakeTests(TransactionTestCase):
 
         self.assertTrue(admin_done.is_set())
         self.assertEqual(errors, [])
-        self.assertEqual(accepted, {"value": True})
+        self.assertEqual(accepted, {"value": "accepted"})
         # The historical Job stays in place; the new Job is appended after it.
         self.assertEqual(job_event_kinds(), [[], ["/start"]])
         historical.refresh_from_db()
         self.assertIsNone(historical.processing_started_at)
+
+
+def make_bot_info(username: str = "LockBot") -> BotFullInfo:
+    """Build the ``getMe`` result used by the identity lock tests."""
+    return BotFullInfo(
+        id=123,
+        is_bot=True,
+        first_name="Lock Bot",
+        can_join_groups=True,
+        can_read_all_group_messages=False,
+        supports_guest_queries=False,
+        supports_inline_queries=False,
+        needs_inline_query_location=False,
+        can_connect_to_business=False,
+        has_main_web_app=False,
+        has_topics_enabled=False,
+        allows_users_to_create_topics=False,
+        has_topic_sidebar=False,
+        can_manage_bots=False,
+        supports_join_request_queries=False,
+        username=username,
+    )
+
+
+@skipUnless(connection.vendor == "postgresql", "row locks require PostgreSQL")
+class BotStateLockTests(TransactionTestCase):
+    """Telegram network calls must not hold the shared Bot row lock."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="bot-state-lock",
+            telegram_api_token="123456:ABC-DEF1234abcdef",
+            telegram_usernames=["LockBot"],
+        )
+
+    def start(self, target, errors: list[BaseException]) -> threading.Thread:
+        def wrapper() -> None:
+            try:
+                target()
+            except BaseException as exc:  # pragma: no cover - diagnostics
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=wrapper)
+        thread.start()
+        return thread
+
+    def assert_bot_row_is_unlocked(self) -> None:
+        with transaction.atomic():
+            locked = (
+                Bot.objects.select_for_update(nowait=True)
+                .filter(pk=self.bot.pk)
+                .first()
+            )
+        self.assertIsNotNone(locked)
+
+    def test_long_poll_does_not_hold_the_bot_row_lock(self):
+        polling = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        def blocked_get_updates(*_args, **_kwargs):
+            polling.set()
+            release.wait(10)
+            return []
+
+        def poll() -> None:
+            with patch(
+                "aiogram.Bot.get_updates",
+                autospec=True,
+                side_effect=blocked_get_updates,
+            ):
+                telegram_ingest()
+
+        thread = self.start(poll, errors)
+        self.assertTrue(polling.wait(10))
+        self.assert_bot_row_is_unlocked()
+
+        release.set()
+        thread.join(10)
+        self.assertEqual(errors, [])
+
+    def test_get_me_does_not_hold_the_bot_row_lock(self):
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        def blocked_get_me(*_args, **_kwargs):
+            entered.set()
+            release.wait(10)
+            return make_bot_info()
+
+        def refresh() -> None:
+            with patch("aiogram.Bot.get_me", autospec=True, side_effect=blocked_get_me):
+                refresh_bot_identity(self.bot)
+
+        thread = self.start(refresh, errors)
+        self.assertTrue(entered.wait(10))
+        self.assert_bot_row_is_unlocked()
+
+        release.set()
+        thread.join(10)
+        self.assertEqual(errors, [])
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_usernames, ["LockBot"])
+
+    @override_settings(BASE_URL="https://example.com")
+    def test_webhook_check_does_not_hold_the_bot_row_lock(self):
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        def blocked_webhook_info(*_args, **_kwargs):
+            entered.set()
+            release.wait(10)
+            return WebhookInfo(
+                url="https://example.com/webhook/",
+                has_custom_certificate=False,
+                pending_update_count=0,
+            )
+
+        def check() -> None:
+            with patch(
+                "aiogram.Bot.get_webhook_info",
+                autospec=True,
+                side_effect=blocked_webhook_info,
+            ):
+                _manage_webhook_for_bot(self.bot)
+
+        thread = self.start(check, errors)
+        self.assertTrue(entered.wait(10))
+        self.assert_bot_row_is_unlocked()
+
+        release.set()
+        thread.join(10)
+        self.assertEqual(errors, [])
+        self.bot.refresh_from_db()
+        self.assertIsNotNone(self.bot.webhook_enabled_at)
+
+    def test_updates_are_dropped_when_the_token_changes_during_the_poll(self):
+        polling = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        def blocked_get_updates(*_args, **_kwargs):
+            polling.set()
+            release.wait(10)
+            return [intake_message(100, text="late")]
+
+        def poll() -> None:
+            with patch(
+                "aiogram.Bot.get_updates",
+                autospec=True,
+                side_effect=blocked_get_updates,
+            ):
+                telegram_ingest()
+
+        thread = self.start(poll, errors)
+        self.assertTrue(polling.wait(10))
+        with transaction.atomic():
+            Bot.objects.filter(pk=self.bot.pk).update(
+                telegram_api_token="654321:ZYX-WVU9876fedcba"
+            )
+
+        release.set()
+        thread.join(10)
+        self.assertEqual(errors, [])
+
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_update_offset, 0)
+        self.assertFalse(IntakeBuffer.objects.exists())
+        self.assertFalse(Job.objects.exists())
