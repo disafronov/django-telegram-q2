@@ -34,9 +34,16 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
   Q2 chain runs `telegram_ack` first, and `ready_for_processing()` additionally
   requires the persisted `ack_finished_at`. A failed reaction call never blocks
   processing, and the reaction lifecycle ends with delivery.
+- **Commands and callback queries.** Plain text, Telegram bot commands, and
+  inline keyboard callbacks all become native aiogram `Update` payloads in
+  `Job`s. Commands are recognised by Telegram's `bot_command` entity and
+  matched against the bot's own usernames; callback queries are acknowledged
+  with `answerCallbackQuery`. Only plain text is debounced — every event still
+  follows the same processing and delivery sequences.
 - **Native aiogram events.** `Job.raw_input` and `IntakeBuffer.updates` store
   the original Telegram updates as JSON payloads produced by aiogram's own
-  serializer. No custom event classes or extracted-text fallbacks are used.
+  serializer. No custom event classes, extracted-text fallbacks, or
+  package-specific event types are used.
 - **Native aiogram methods out.** `Worker.process()` returns
   `aiogram.methods.TelegramMethod` instances. The package serializes them,
   persists them before delivery, and executes them through the same aiogram
@@ -80,7 +87,9 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
 - django-q2 **>= 1.11.1, < 2.0** (and its broker — Redis/ORM/…). The ACK →
   processing chain needs `async_chain` and result saving; see
   [ACK before processing](#ack-before-processing).
-- `cryptography` and `aiogram` 3.x (declared as dependencies)
+- `cryptography`, and `aiogram` **>= 3.34** (declared as dependencies); the
+  bot identity comes from the SDK's `getMe` result, which reports the
+  active usernames in that version
 - **PostgreSQL recommended** for production (the pipeline relies on
   `SELECT … SKIP LOCKED`; SQLite works for local development and tests).
 
@@ -180,9 +189,9 @@ for the package models.
 
 | Model | Purpose |
 | --- | --- |
-| `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
+| `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, `telegram_usernames` fetched from `getMe`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
-| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads; NULL only until processing finishes; for a processing failure it is the service reaction removal plus the error message) + `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
+| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads; NULL only until processing finishes; for a processing failure it is the optional service reaction removal plus the error message) + `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
 | `JobAttachment` | Durable `BufferedInputFile` content keyed by `attach://` identifier and scoped to its `Job`; stores bytes either in a `BinaryField` or through a `FileField`/Django Storage. |
 | `IntakeBuffer` | Mutable accumulator of consecutive events before a `Job` is created; one open buffer per subscriber (`bot` + `chat_id` + `user_id`). `message_id` points at the most recently appended message, and `updates` holds the ordered JSON payload list. |
 
@@ -195,13 +204,24 @@ for queue queries.
 1. **Intake.** Either the `/webhook/` view (when a webhook is registered) or
    `telegram_ingest` (long-polling) calls `accept_telegram_update`. It atomically
    records `(bot, update_id)` and ignores an update already accepted through
-   either transport. Supported plain-text messages pass to the debounce buffer
-   of their subscriber — `(bot, chat_id, user_id)`, all native Telegram numeric
-   identifiers. Messages of different users in one group chat get separate
-   buffers and separate Jobs. Events within `TELEGRAM_INTAKE_DEBOUNCE_SECONDS`
-   of the last one are appended to the open buffer and advance its `message_id`;
-   otherwise the buffer is flushed into a `Job` first. The stored payload is the
-   original update unchanged; grouping only appends it in arrival order.
+   either transport. Three kinds of events are supported, all as native
+   `aiogram.types.Update`:
+
+   - a plain text message enters the debounce buffer of its subscriber —
+     `(bot, chat_id, user_id)`, all native Telegram numeric identifiers;
+   - a message carrying a `bot_command` entity addressed to this bot flushes
+     that buffer and becomes a `Job` of its own;
+   - a callback query carrying a chat message flushes that buffer and becomes a
+     `Job` of its own, attributed to the user who pressed the button.
+
+   Messages of different users in one group chat get separate buffers and
+   separate Jobs. Plain text within `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` of the
+   previous message is appended to the open buffer and advances its
+   `message_id`; otherwise the buffer is flushed into a `Job` first. Commands and
+   callback queries are never debounced, so the preceding buffer always becomes
+   an earlier `Job` and the next plain message starts a new buffer. The stored
+   payload is the original update unchanged; grouping only appends it in arrival
+   order. A bot whose `telegram_usernames` is still empty accepts no events.
 2. **ACK → processing.** A `post_save` signal on the new `Job` enqueues one Q2
    chain — `telegram_ack(job_pk)` followed by `Q2_PROCESSING_FUNC(job_pk)` —
    from `transaction.on_commit()`. Processing starts only after the ACK
@@ -231,16 +251,59 @@ for queue queries.
    delivery task. This is at-least-once delivery: an interruption between a
    successful Telegram call and the cursor update may repeat that operation.
 
+### Bot identity and command matching
+
+Telegram recognises a command only at the start of the message text and marks it
+with a `bot_command` `MessageEntity`. The package uses that entity exclusively:
+a `bot_command` entity at offset `0` makes the message a command, and a text that
+merely starts with `/` without the entity stays a plain message. The entity also
+delimits the command token, so a username suffix and arguments never have to be
+guessed. The original update is never modified: the username and arguments stay
+in the stored text, and interpreting them is the application's job.
+
+`Bot.telegram_usernames` holds the usernames the bot answers to, as reported by
+the installed aiogram version's `getMe` (`Bot.usernames()`, which returns the
+main username first and then the active usernames). Values are stored in their
+original spelling; only the comparison is case-insensitive. The command rules
+are:
+
+- `/start` and `/start argument` are commands for the bot that received them;
+- `/start@bot_username` is accepted only when the username is one of the bot's
+  usernames;
+- a command addressed to another bot is ignored before any `IntakeBuffer` row or
+  `Job` is created, and it does not consume the update receipt;
+- a message without a `bot_command` entity, including one with an entity at a
+  non-zero offset, is a plain text message.
+
+`telegram_setup` fetches the identity for every enabled bot, regardless of
+whether the bot uses a webhook or polling. `telegram_ingest` additionally
+fetches it when a bot has no identity yet, before it polls. The rules are
+deliberate about failure:
+
+- a successful `getMe` replaces the stored usernames;
+- a temporary `getMe` failure keeps the last known usernames, so an API hiccup
+  never disables an already identified bot;
+- an empty result is stored as an empty list and means the identity is unknown;
+- changing `telegram_api_token` clears `telegram_usernames`, so events are not
+  accepted under an identity that belongs to the previous token; intake resumes
+  only after `getMe` succeeds for the new token.
+
+The identity is read-only in the Django admin. There is no separate periodic
+identity task; the existing `telegram_setup` schedule refreshes it.
+
 ### Per-subscriber FIFO sequences
 
 A subscriber is the composite key `(bot_id, chat_id, user_id)`. Chat and user
 identifiers come directly from the native aiogram objects: `chat_id` is the
 Telegram chat id (negative for groups and channels), `user_id` is the sender's
-Telegram user id, and `message_id` is the last accepted message. Events that
-cannot be attributed to a sender — a message without `from_user` — are ignored
-at intake instead of being stored under a fabricated identifier. There is no
-separate subscriber model; the key is a database index on `Job` and
-`IntakeBuffer`.
+Telegram user id, and `message_id` is the last accepted message. For a callback
+query `chat_id` and `message_id` come from the message carrying the keyboard,
+while `user_id` is the user who pressed the button — not the sender of that
+message. Events that cannot be attributed to a subscriber — a message without
+`from_user`, or an inline callback query that only carries `inline_message_id`
+and no chat — are ignored at intake instead of being stored under a fabricated
+identifier. There is no separate subscriber model; the key is a database index
+on `Job` and `IntakeBuffer`.
 
 Each subscriber owns two independent logical sequences, both ordered by
 `(created_at, id)`:
@@ -272,9 +335,13 @@ by another Job, so a reopened historical Job cannot run in parallel with a Job
 that is currently in flight. Intake creation is
 serialized per subscriber by the partial unique constraint on open buffers plus
 a lock on the subscriber's newest Job, so an earlier Job cannot become visible
-after a later Job was already claimed. There are no global processing or
-delivery locks: different users of one chat, one user across chats, and one user
-across bots are independent.
+after a later Job was already claimed. Commands and callback queries pass
+through the same open buffer row — they lock or create it, flush it, and create
+their own buffer that is flushed in the same transaction — which is what keeps
+their Job creation ordered against a concurrent plain message and against
+another direct event. There are no global processing or delivery locks:
+different users of one chat, one user across chats, and one user across bots are
+independent.
 
 When a stage finishes (success, processing error, or terminal delivery error),
 `transaction.on_commit()` hands the next ready Job of that subscriber to Q2
@@ -326,19 +393,27 @@ The chain is a scheduling aid, not the guarantee.
 recovery, and the admin retry action. A chain that is lost, duplicated, or
 reordered can therefore delay processing, but never let it bypass the ACK.
 
+A plain message or command is acknowledged with the configured service
+reaction on its source message. A callback query is acknowledged with a native
+`answerCallbackQuery` that carries only the callback query identifier: no
+automatic text, no alert, no reaction on a message that holds an inline
+keyboard. That answer does not depend on `TELEGRAM_ACK_REACTION`, and it does not
+wait for earlier Jobs of the subscriber: FIFO governs processing and delivery,
+not the acknowledgement of an event.
+
 `Job.ack_finished_at` records that the **attempt** finished, whatever its
 outcome:
 
-- the reaction was set;
+- the reaction was set, or the callback query was answered;
 - the Bot API call failed (logged, not raised);
-- `TELEGRAM_ACK_REACTION` is empty, so ACK is disabled;
+- `TELEGRAM_ACK_REACTION` is empty, so no reaction was set;
 - the Job has no `message_id` to react to;
 - the reaction was already cleaned up after delivery, so a stale ACK task must
   not revive it.
 
 There is no ACK attempt counter, no ACK error field, and no separate ACK queue:
 one auxiliary attempt per Job is enough, and business processing never depends
-on Telegram accepting the reaction.
+on Telegram accepting the acknowledgement.
 
 The ACK task locks the Job row with `select_for_update(skip_locked=True)` before
 touching the message. A duplicate or concurrent execution finds the row already
@@ -592,7 +667,10 @@ The rules, applied to the source message identified by `Job.chat_id` and
   persisted before the error message is attempted;
 - with `TELEGRAM_ACK_REACTION` empty no cleanup is added: the package never
   removes a reaction it was not configured to set. A reaction left over from
-  an earlier configuration change is not removed automatically.
+  an earlier configuration change is not removed automatically;
+- a Job created from a callback query gets no cleanup at all: it was
+  acknowledged with `answerCallbackQuery`, and no service reaction was ever set
+  on the message carrying the keyboard.
 
 The package does not interpret Bot API error codes or texts. A reaction
 removal is classified by the same delivery policy as any other operation: a
@@ -690,11 +768,20 @@ follow the normal `Job` lifecycle (including any project-specific cleanup).
 - Set `BASE_URL` to a publicly reachable HTTPS URL. `telegram_setup` registers
   the webhook (with the per-bot `webhook_secret` sent as the
   `X-Telegram-Bot-Api-Secret-Token` header, which the view verifies).
+- Both transports request the same `allowed_updates = ["message",
+  "callback_query"]`. Commands are ordinary messages with a `bot_command`
+  entity, so they need no separate update type. A webhook registered by an
+  earlier release with only `["message"]` is treated as unhealthy and
+  registered again, so callback queries are delivered without manual action.
 - If `BASE_URL` is empty, or Telegram reports a webhook error / too many pending
   updates, the app deletes the webhook and falls back to `telegram_ingest`
   long-polling. After `WEBHOOK_COOLDOWN_SECONDS` it retries webhook
   registration.
-- The view rejects any request without a matching secret header with `404`.
+- `telegram_ingest` polls only for bots whose identity is known; it fetches a
+  missing identity first and skips the bot when `getMe` fails.
+- The view rejects any request without a matching secret header with `404`. A
+  verified bot whose identity is not known yet answers `503`, which makes
+  Telegram redeliver the update after `telegram_setup` stored the identity.
 
 ## Settings reference
 
@@ -727,7 +814,8 @@ follow the normal `Job` lifecycle (including any project-specific cleanup).
 ## Upgrading to 2.0
 
 Version 2.0 is a breaking release: the input contract now uses native aiogram
-events instead of extracted prompt text.
+events instead of extracted prompt text. Supported events are plain text
+messages, Telegram bot commands, and callback queries from inline keyboards.
 
 - `Job.raw_input` is a `JSONField` containing a list of serialized
   `aiogram.types.Update` payloads.
@@ -792,6 +880,12 @@ that invariant. The migration **aborts** if any Job finished processing with a
 NULL `raw_output` (only possible with an intermediate 2.0 build, because the
 documented 1.x upgrade starts from an empty Job table). It never fabricates or
 deletes rows: archive, delete, or reset those Jobs and rerun migrate.
+`0011_bot_telegram_usernames` adds `Bot.telegram_usernames`, the list of
+usernames reported by `getMe`. Existing bots start with an empty list, which
+means their identity is not known yet: webhook requests for those bots answer
+`503` and polling is skipped until `telegram_setup` fetches the identity. The
+first setup cycle after the upgrade does that automatically; no action is
+required beyond running the schedules.
 
 Recommended upgrade order:
 
@@ -804,8 +898,10 @@ Recommended upgrade order:
 4. Deploy the 2.0 code.
 5. Run `python manage.py migrate`.
 6. Update each worker to the `process(*, bot_id, updates) -> (methods, error)`
-   signature.
-7. Restart `qcluster`.
+   signature. `updates` may contain commands and callback queries as well as
+   plain messages; filtering them is the application's responsibility.
+7. Restart `qcluster` and leave `telegram_setup` enabled: the first cycle stores
+   the bot identity that command matching and intake require.
 
 If you prefer a clean cutover and do not need historical pipeline rows, step 3
 can be a plain `DELETE` after the backup. If you need an audit trail, keep the
