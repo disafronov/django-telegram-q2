@@ -54,7 +54,9 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
   allowing exact-match lookups.
 - **Shipped admin + migrations.** `Bot`/`Job`/`IntakeBuffer` are registered with
   the admin, including "retry job", "retry delivery" and "rotate webhook secret"
-  actions. Migrations are included.
+  actions. `Job` is read-only in the admin except for deletion; deleting a Job
+  cascades to its attachments and removes Storage files after commit. Migrations
+  are included.
 - **Zero worker assumptions.** The package owns transport and scheduling; you
   implement `process()` and point `Q2_PROCESSING_FUNC` at it.
 
