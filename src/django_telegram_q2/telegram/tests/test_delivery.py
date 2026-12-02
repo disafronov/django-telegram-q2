@@ -185,6 +185,9 @@ class TelegramDeliveryTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.delivery_cursor, 1)
         self.assertIn("bad request", job.delivery_error)
+        # The first operation succeeded and reset the counter; the terminal
+        # failure of the second operation is its first failed attempt.
+        self.assertEqual(job.delivery_attempt_count, 1)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertFalse(Schedule.objects.filter(schedule_type=Schedule.ONCE).exists())
 
@@ -212,6 +215,7 @@ class TelegramDeliveryTests(TestCase):
         run_bot.assert_not_called()
         job.refresh_from_db()
         self.assertIn("Unknown aiogram method", job.delivery_error)
+        self.assertEqual(job.delivery_attempt_count, 1)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertFalse(Schedule.objects.filter(schedule_type=Schedule.ONCE).exists())
 
@@ -376,6 +380,7 @@ class TelegramDeliveryTests(TestCase):
 
         job.refresh_from_db()
         self.assertIn("bad request", job.delivery_error)
+        self.assertEqual(job.delivery_attempt_count, 1)
         self.assertIsNotNone(job.delivery_finished_at)
 
     # --- automatic retries for temporary failures -------------------------
@@ -449,7 +454,8 @@ class TelegramDeliveryTests(TestCase):
             telegram_deliver(job_pk=job.pk)
 
         job.refresh_from_db()
-        self.assertEqual(job.delivery_attempt_count, 5)
+        # The failed attempt that exhausts the budget is counted too.
+        self.assertEqual(job.delivery_attempt_count, 6)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertIsNone(job.delivery_next_retry_at)
         self.assertFalse(Schedule.objects.filter(schedule_type=Schedule.ONCE).exists())
@@ -465,7 +471,7 @@ class TelegramDeliveryTests(TestCase):
             telegram_deliver(job_pk=job.pk)
 
         job.refresh_from_db()
-        self.assertEqual(job.delivery_attempt_count, 0)
+        self.assertEqual(job.delivery_attempt_count, 1)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertIsNone(job.delivery_next_retry_at)
         self.assertFalse(Schedule.objects.filter(schedule_type=Schedule.ONCE).exists())
@@ -544,6 +550,64 @@ class TelegramDeliveryTests(TestCase):
         # the second operation is the first failed attempt for that operation.
         self.assertEqual(job.delivery_cursor, 1)
         self.assertEqual(job.delivery_attempt_count, 1)
+
+    @override_settings(
+        TELEGRAM_DELIVERY_RETRY_BASE_SECONDS=30,
+        TELEGRAM_DELIVERY_RETRY_JITTER=0,
+    )
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_next_operation_gets_a_fresh_retry_budget(self, run_bot):
+        """A spent budget must not leak from one operation to the next.
+
+        The Job instance is fetched before delivery starts, while the counter
+        is reset in the database after each confirmed operation. The failure of
+        the second operation therefore has to start a new budget.
+        """
+        first = SendMessage(chat_id=123, text="first")
+        second = SendMessage(chat_id=123, text="second")
+        # Four failed attempts: the delivery of the first operation is its last
+        # allowed attempt under the default MAX_RETRIES of 5.
+        job = self._job([first, second], delivery_attempt_count=4)
+        run_bot.side_effect = fake_run_bot(FakeBot(fail_on=2))
+
+        before = timezone.now()
+        telegram_deliver(job_pk=job.pk)
+        after = timezone.now()
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 1)
+        self.assertEqual(job.delivery_attempt_count, 1)
+        self.assertIsNone(job.delivery_finished_at)
+        self.assertIsNotNone(job.delivery_error)
+        # The first failed attempt of the second operation uses the initial
+        # backoff delay, not the delay of an exhausted budget.
+        self.assertGreaterEqual(
+            job.delivery_next_retry_at,
+            before + timedelta(seconds=30),
+        )
+        self.assertLessEqual(
+            job.delivery_next_retry_at,
+            after + timedelta(seconds=30),
+        )
+
+        schedule = Schedule.objects.get(schedule_type=Schedule.ONCE)
+        self.assertEqual(schedule.next_run, job.delivery_next_retry_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_permanent_failure_after_retries_increments_the_counter(self, run_bot):
+        method = SendMessage(chat_id=123, text="first")
+        job = self._job([method], delivery_attempt_count=2)
+        run_bot.side_effect = fake_run_bot(
+            FakeBot(fail_on=1, error=TelegramBadRequest(method, "bad request"))
+        )
+
+        with self.assertRaisesRegex(TelegramBadRequest, "bad request"):
+            telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_attempt_count, 3)
+        self.assertIsNotNone(job.delivery_finished_at)
+        self.assertFalse(Schedule.objects.filter(schedule_type=Schedule.ONCE).exists())
 
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_transient_error_message_delivery_is_retried(self, run_bot):
