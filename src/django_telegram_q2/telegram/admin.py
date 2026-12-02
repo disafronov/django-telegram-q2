@@ -3,10 +3,11 @@ from typing import Any
 
 from django.contrib import admin, messages
 from django.db import transaction
-from django.db.models import Q, QuerySet
+from django.db.models import Q, QuerySet, TextField
+from django.db.models.functions import Cast
 from django.http import HttpRequest
 from django.utils import timezone
-from django.utils.text import Truncator
+from django.utils.text import Truncator, smart_split, unescape_string_literal
 from django.utils.translation import ngettext
 
 from ..common.admin import CHANGES_FIELDSET, AdminModelForm
@@ -20,6 +21,20 @@ def preview_text(value: str | None) -> str:
     if not value:
         return ""
     return Truncator(value).chars(JOB_PREVIEW_LENGTH)
+
+
+def _json_text_variants(term: str) -> tuple[str, ...]:
+    """Return the literal and JSON-escaped spellings of a search term.
+
+    Django's SQLite JSONField stores values with ``ensure_ascii=True``, so
+    non-ASCII text is kept as ``\\uXXXX`` escapes, while PostgreSQL JSONB casts
+    to text without escaping. Searching both spellings keeps admin search
+    behaviour equivalent on the two supported backends.
+    """
+    escaped = json.dumps(term, ensure_ascii=True)[1:-1]
+    if escaped == term:
+        return (term,)
+    return (term, escaped)
 
 
 def _subscribers(pks: list[int]) -> set[tuple[int, int, int]]:
@@ -201,7 +216,11 @@ class JobAdmin(admin.ModelAdmin):
         "updated_at",
     )
     list_select_related = ["bot"]
-    search_fields = ["processing_error", "delivery_error"]
+    # ``raw_input`` is a JSONField, so its text content is not a concrete
+    # searchable column. Cast it to text in the queryset and search that
+    # annotation; this works on both PostgreSQL (JSONB -> text) and SQLite
+    # (JSON is stored as text) without a new field, index, or dependency.
+    search_fields = ["raw_input_text", "processing_error", "delivery_error"]
     list_filter = (
         "created_at",
         "ack_cleanup_finished_at",
@@ -267,6 +286,41 @@ class JobAdmin(admin.ModelAdmin):
         "updated_at",
         "created_at",
     )
+
+    def get_search_results(
+        self,
+        request: HttpRequest,
+        queryset: QuerySet[Job],
+        search_term: str,
+    ) -> tuple[QuerySet[Job], bool]:
+        """Search JSON text and both error columns with admin term rules.
+
+        Django's default search uses one lookup per field. The JSON annotation
+        needs two lookups per term: the literal spelling and the ASCII-escaped
+        spelling that SQLite stores. The search is local to the Job row, so it
+        cannot introduce duplicates.
+        """
+        if not search_term:
+            return queryset, False
+
+        # Annotate only for a search, so the normal changelist does not cast
+        # the JSON column on every page load.
+        queryset = queryset.annotate(
+            raw_input_text=Cast("raw_input", output_field=TextField())
+        )
+        term_queries = []
+        for bit in smart_split(search_term):
+            if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                bit = unescape_string_literal(bit)
+            condition = Q()
+            for field in self.get_search_fields(request):
+                if field == "raw_input_text":
+                    for variant in _json_text_variants(bit):
+                        condition |= Q(raw_input_text__icontains=variant)
+                else:
+                    condition |= Q(**{f"{field}__icontains": bit})
+            term_queries.append(condition)
+        return queryset.filter(*term_queries), False
 
     @admin.display(ordering="raw_input")
     def raw_input_preview(self, obj: Job) -> str:
