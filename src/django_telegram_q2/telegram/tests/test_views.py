@@ -49,6 +49,7 @@ class WebhookViewTests(TestCase):
             "message_id": message_id,
             "date": date,
             "chat": {"id": chat_id, "type": "private"},
+            "from": {"id": 7, "is_bot": False, "first_name": "Alice"},
         }
         if text is not None:
             message["text"] = text
@@ -132,8 +133,8 @@ class WebhookViewTests(TestCase):
 
         buffer = IntakeBuffer.objects.get()
         self.assertEqual(buffer.bot, self.bot)
-        self.assertEqual(buffer.chat_id, "42")
-        self.assertEqual(buffer.reply_to_message_id, 99)
+        self.assertEqual(buffer.chat_id, 42)
+        self.assertEqual(buffer.message_id, 99)
         restored = self._restored(buffer.updates)
         self.assertEqual(len(restored), 1)
         self.assertEqual(restored[0].message.text, "hello world")
@@ -197,7 +198,7 @@ class WebhookViewTests(TestCase):
         )
         self.assertEqual([update.update_id for update in restored], [1, 2])
         self.assertEqual(buffer.message_count, 2)
-        self.assertEqual(buffer.reply_to_message_id, 10)
+        self.assertEqual(buffer.message_id, 11)
         self.assertEqual(buffer.last_message_ts, 1700000005)
         self.assertIsNone(buffer.flushed_at)
         self.assertFalse(Job.objects.exists())
@@ -236,11 +237,11 @@ class WebhookViewTests(TestCase):
             [update.message.text for update in flushed_updates],
             ["first"],
         )
-        self.assertEqual(flushed.reply_to_message_id, 10)
+        self.assertEqual(flushed.message_id, 10)
         job = Job.objects.get()
         job_updates = self._restored(job.raw_input)
         self.assertEqual([update.message.text for update in job_updates], ["first"])
-        self.assertEqual(job.reply_to_message_id, 10)
+        self.assertEqual(job.message_id, 10)
         open_buffer = IntakeBuffer.objects.get(flushed_at__isnull=True)
         open_updates = self._restored(open_buffer.updates)
         self.assertEqual(

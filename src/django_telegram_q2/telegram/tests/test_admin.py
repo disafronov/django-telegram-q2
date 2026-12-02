@@ -245,8 +245,9 @@ class JobAdminTests(TestCase):
             telegram_api_token="telegram-token",
         )
         cls.job = Job.objects.create(
+            user_id=1,
             bot=bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[],
         )
 
@@ -283,8 +284,9 @@ class JobAdminTests(TestCase):
             (
                 "id",
                 "bot",
-                "reply_target",
-                "reply_to_message_id",
+                "chat_id",
+                "user_id",
+                "message_id",
                 "delivery_cursor",
                 "raw_input_preview",
                 "raw_output_preview",
@@ -306,8 +308,9 @@ class JobAdminTests(TestCase):
                         "fields": (
                             "id",
                             "bot",
-                            "reply_target",
-                            "reply_to_message_id",
+                            "chat_id",
+                            "user_id",
+                            "message_id",
                             "raw_input",
                             "raw_output",
                             "processing_error",
@@ -337,8 +340,9 @@ class JobAdminTests(TestCase):
             (
                 "id",
                 "bot",
-                "reply_target",
-                "reply_to_message_id",
+                "chat_id",
+                "user_id",
+                "message_id",
                 "raw_input",
                 "raw_output",
                 "processing_error",
@@ -395,8 +399,9 @@ class JobAdminTests(TestCase):
         request = MagicMock()
         admin.message_user = MagicMock()
         job = Job.objects.create(
+            user_id=1,
             bot=self.job.bot,
-            reply_target="retry-job",
+            chat_id=2001,
             raw_input=[],
             processing_started_at=self.job.created_at,
             processing_error="processing down",
@@ -425,8 +430,9 @@ class JobAdminTests(TestCase):
         request = MagicMock()
         admin.message_user = MagicMock()
         job = Job.objects.create(
+            user_id=1,
             bot=self.job.bot,
-            reply_target="retry-attachments",
+            chat_id=2002,
             raw_input=[],
             raw_output=[],
             delivery_cursor=2,
@@ -459,8 +465,9 @@ class JobAdminTests(TestCase):
         request = MagicMock()
         admin.message_user = MagicMock()
         job = Job.objects.create(
+            user_id=1,
             bot=self.job.bot,
-            reply_target="retry-storage",
+            chat_id=2003,
             raw_input=[],
             raw_output=[],
             processing_started_at=self.job.created_at,
@@ -487,8 +494,9 @@ class JobAdminTests(TestCase):
         request = MagicMock()
         admin.message_user = MagicMock()
         job = Job.objects.create(
+            user_id=1,
             bot=self.job.bot,
-            reply_target="retry-delivery-attachments",
+            chat_id=2004,
             raw_input=[],
             raw_output=[],
             delivery_cursor=2,
@@ -520,8 +528,9 @@ class JobAdminTests(TestCase):
         request = MagicMock()
         admin.message_user = MagicMock()
         job = Job.objects.create(
+            user_id=1,
             bot=self.job.bot,
-            reply_target="retry-delivery",
+            chat_id=2005,
             raw_input=[],
             raw_output=[],
             processing_started_at=self.job.created_at,
@@ -556,6 +565,7 @@ class JobAdminTests(TestCase):
 
         ts = int(timezone.now().timestamp())
         buffer = IntakeBuffer.objects.create(
+            user_id=1,
             bot=self.job.bot,
             chat_id=100500,
             message_count=1,
@@ -586,8 +596,9 @@ class JobAdminDeletionTests(TestCase):
 
     def _job(self) -> Job:
         return Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[],
         )
 
@@ -657,8 +668,9 @@ class JobAdminDeletePermissionTests(TestCase):
 
     def _job(self) -> Job:
         return Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[],
         )
 

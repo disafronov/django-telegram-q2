@@ -31,6 +31,7 @@ def make_update(
                 "message_id": message_id,
                 "date": date,
                 "chat": {"id": chat_id, "type": "private"},
+                "from": {"id": 7, "is_bot": False, "first_name": "Alice"},
                 "text": text,
             },
         }
@@ -57,8 +58,9 @@ class WorkerPollSelectRelatedTests(TestCase):
 
     def test_poll_select_related_is_applied(self):
         Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="1",
+            chat_id=1,
             raw_input=[update_payload(make_update(1, text="hi"))],
         )
 
@@ -79,8 +81,9 @@ class WorkerPollSelectRelatedTests(TestCase):
 
     def test_poll_without_filters_selects_any_ready_job(self):
         Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="1",
+            chat_id=1,
             raw_input=[update_payload(make_update(1, text="hi"))],
         )
 
@@ -126,8 +129,9 @@ class WorkerExtendedTests(TestCase):
 
     def _job(self, updates: list[dict] | None = None) -> Job:
         return Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="1",
+            chat_id=1,
             raw_input=(
                 updates if updates is not None else [update_payload(make_update(1))]
             ),
@@ -246,8 +250,9 @@ class WorkerInputContractTests(TestCase):
             make_update(11, text="second", message_id=2),
         ]
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[update_payload(update) for update in updates],
         )
         seen: list[tuple[int, list[int], list[str]]] = []
@@ -269,8 +274,9 @@ class WorkerInputContractTests(TestCase):
 
     def test_deserialization_error_is_recorded_and_reraised(self):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[{"update_id": 10, "message": {}}],
         )
         called = False
@@ -302,8 +308,9 @@ class WorkerResultPersistenceTests(TestCase):
 
     def _job(self) -> Job:
         return Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="1",
+            chat_id=1,
             raw_input=[update_payload(make_update(1))],
         )
 

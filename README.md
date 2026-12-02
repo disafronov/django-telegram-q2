@@ -26,6 +26,10 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
   explicit `processing_*` / `delivery_*` timestamps and database-level
   check constraints, so a crashed worker or dropped task is safe to retry.
   Delivery retries may produce duplicates after an ambiguous interruption.
+- **Per-subscriber FIFO.** Jobs of one subscriber — `(bot, chat, user)` —
+  are processed and delivered in creation order through two independent
+  sequences. Different subscribers, and processing versus delivery, run in
+  parallel without global locks.
 - **Native aiogram events.** `Job.raw_input` and `IntakeBuffer.updates` store
   the original Telegram updates as JSON payloads produced by aiogram's own
   serializer. No custom event classes or extracted-text fallbacks are used.
@@ -172,9 +176,9 @@ for the package models.
 | --- | --- |
 | `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
-| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads) or `processing_error` → delivery state. `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
+| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads) or `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
 | `JobAttachment` | Durable `BufferedInputFile` content keyed by `attach://` identifier and scoped to its `Job`; stores bytes either in a `BinaryField` or through a `FileField`/Django Storage. |
-| `IntakeBuffer` | Mutable accumulator of consecutive chat events before a `Job` is created; one open buffer per `bot`+`chat`. Its `updates` field holds the ordered JSON payload list. |
+| `IntakeBuffer` | Mutable accumulator of consecutive events before a `Job` is created; one open buffer per subscriber (`bot` + `chat_id` + `user_id`). `message_id` points at the most recently appended message, and `updates` holds the ordered JSON payload list. |
 
 `Job.objects` is a `JobQuerySet` with `ready_for_processing()`,
 `stale_processing(cutoff)`, `ready_for_delivery()` and `stale_delivery(cutoff)`
@@ -185,18 +189,21 @@ for queue queries.
 1. **Intake.** Either the `/webhook/` view (when a webhook is registered) or
    `telegram_ingest` (long-polling) calls `accept_telegram_update`. It atomically
    records `(bot, update_id)` and ignores an update already accepted through
-   either transport. Supported plain-text messages pass to the debounce buffer:
-   events within `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` of the last one are appended
-   to the open `IntakeBuffer`; otherwise the buffer is flushed into a `Job`
-   first. The stored payload is the original update unchanged; grouping only
-   appends it in arrival order.
+   either transport. Supported plain-text messages pass to the debounce buffer
+   of their subscriber — `(bot, chat_id, user_id)`, all native Telegram numeric
+   identifiers. Messages of different users in one group chat get separate
+   buffers and separate Jobs. Events within `TELEGRAM_INTAKE_DEBOUNCE_SECONDS`
+   of the last one are appended to the open buffer and advance its `message_id`;
+   otherwise the buffer is flushed into a `Job` first. The stored payload is the
+   original update unchanged; grouping only appends it in arrival order.
 2. **Processing.** A `post_save` signal on the new `Job` enqueues
    `Q2_PROCESSING_FUNC(job_pk)`. `Worker.run` restores the stored payloads into
    native `aiogram.types.Update` objects, calls your `process()`, serializes the
    returned `TelegramMethod` list and attachments, and only then persists
-   `processing_finished_at`; a second signal enqueues `telegram_deliver`.
-   A serialization failure is stored as `processing_error`, so no delivery of a
-   partially written result occurs.
+   `processing_finished_at`; a second signal enqueues `telegram_deliver` and the
+   next processing-ready Job of the same subscriber. A serialization failure is
+   stored as `processing_error`, so no delivery of a partially written result
+   occurs.
 3. **Delivery.** `telegram_deliver` restores the stored methods and their
    `BufferedInputFile` attachments, then executes them sequentially through
    `run_bot()`. After each confirmed Telegram call it advances
@@ -212,6 +219,67 @@ for queue queries.
    reset after `Q2_DELIVERY_STALE_JOB_SECONDS` and retried by the periodic
    delivery task. This is at-least-once delivery: an interruption between a
    successful Telegram call and the cursor update may repeat that operation.
+
+### Per-subscriber FIFO sequences
+
+A subscriber is the composite key `(bot_id, chat_id, user_id)`. Chat and user
+identifiers come directly from the native aiogram objects: `chat_id` is the
+Telegram chat id (negative for groups and channels), `user_id` is the sender's
+Telegram user id, and `message_id` is the last accepted message. Events that
+cannot be attributed to a sender — a message without `from_user` — are ignored
+at intake instead of being stored under a fabricated identifier. There is no
+separate subscriber model; the key is a database index on `Job` and
+`IntakeBuffer`.
+
+Each subscriber owns two independent logical sequences, both ordered by
+`(created_at, id)`:
+
+- **Processing.** A Job is claimable only after every earlier Job of the same
+  subscriber has finished processing, including one that ended with
+  `processing_error`. Processing does not wait for the previous Job's delivery.
+- **Delivery.** A Job is claimable only after its own processing is finished,
+  every earlier Job of the same subscriber has finished delivery, and the
+  existing readiness rules hold (`delivery_next_retry_at` included). An earlier
+  Job whose processing is unfinished blocks delivery too. A terminal delivery
+  failure finishes the stage; a temporary failure keeps it unfinished, so later
+  Jobs wait for the retry.
+
+The same predicates (`Job.objects.ready_for_processing()` and
+`ready_for_delivery()`) are used by direct `job_pk` calls, the periodic
+`telegram_deliver` / processing polls, stale-claim recovery, scheduled delivery
+retries, and admin retry actions. They are correlated `Exists` checks over the
+partial indexes `tg_job_fifo_processing_idx` and `tg_job_fifo_delivery_idx`, so
+the database decides the order rather than the Django Q2 broker.
+
+Concurrency relies on row locking. Claims use `select_for_update()` with
+`skip_locked=True`; a locked or already-claimed earlier Job still blocks its
+successors because the FIFO predicate depends on committed stage completion, not
+on whether a row is locked. A second guard excludes a subscriber whose same
+stage is already claimed by another Job, so a reopened historical Job cannot run
+in parallel with a Job that is currently in flight. Intake creation is
+serialized per subscriber by the partial unique constraint on open buffers plus
+a lock on the subscriber's newest Job, so an earlier Job cannot become visible
+after a later Job was already claimed. There are no global processing or
+delivery locks: different users of one chat, one user across chats, and one user
+across bots are independent.
+
+When a stage finishes (success, processing error, or terminal delivery error),
+`transaction.on_commit()` hands the next ready Job of that subscriber to Q2
+through the existing task functions. A temporary delivery failure schedules only
+its own retry and does not advance the delivery sequence. Repeated or stale
+hand-offs are harmless: each task re-checks the readiness predicates, and the
+periodic tasks remain the backstop when an immediate hand-off is lost.
+
+Retrying a historical Job from the admin reopens it at its original position.
+Later Jobs that already finished stay finished; they are not reordered or
+re-run. Any later Job that is still unfinished waits for the reopened Job,
+because FIFO is defined by Job creation order. `created_at` is never rewritten
+and no additional sequence numbers exist.
+
+SQLite used by the default test run ignores `select_for_update()`, so the
+ordering tests prove predicate and hand-off logic, not row-level concurrency.
+Concurrent-claim behavior is provided by PostgreSQL, where the locks and
+`SKIP LOCKED` are effective.
 
 `telegram_setup`, `telegram_ingest`, `telegram_deliver`,
 `telegram_flush_intake_buffers` and your processing function are all managed
@@ -533,6 +601,10 @@ events instead of extracted prompt text.
   ordered JSON list.
 - `Job.raw_output` is now a `JSONField` containing serialized
   `TelegramMethod` payloads; `[]` means a successful result with no operations.
+- `Job.reply_target` is renamed to `Job.chat_id` and is a native
+  `BigIntegerField`; `Job.reply_to_message_id` is renamed to `Job.message_id`.
+  `Job.user_id` and `IntakeBuffer.user_id` are added, and `IntakeBuffer.chat_id`
+  becomes a `BigIntegerField`. The subscriber key is `(bot, chat_id, user_id)`.
 - `Job.delivery_cursor` tracks the next outgoing operation.
 - `JobAttachment` stores `BufferedInputFile` bytes either in the database or in
   Django Storage.
@@ -556,6 +628,13 @@ release) configured while those files exist. Migration
 `0007_job_delivery_retries` adds `Job.delivery_attempt_count` and
 `Job.delivery_next_retry_at` and widens the stale-delivery index so a crashed
 retry attempt is still recovered; existing Jobs start with no retry state.
+`0008_subscriber_fifo` renames the Job/IntakeBuffer reply columns to native
+`chat_id` / `message_id`, adds `user_id`, and replaces the intake uniqueness,
+readiness, and FIFO indexes. The migration **aborts** when `telegram_job` or
+`telegram_intakebuffer` still contains rows, because the old columns did not
+store the sender and message identifiers and cannot be converted without
+inventing them. This is the same preparation already required by
+`0004_aiogram_update_payloads`: archive or delete those rows before migrating.
 
 Recommended upgrade order:
 

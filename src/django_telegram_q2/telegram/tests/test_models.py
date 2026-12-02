@@ -52,8 +52,9 @@ class JobModelTests(TestCase):
 
         with self.assertRaises(IntegrityError), transaction.atomic():
             Job.objects.create(
+                user_id=1,
                 bot=bot,
-                reply_target="1",
+                chat_id=1,
                 raw_input=[],
                 raw_output=[],
                 processing_finished_at="2024-01-01 00:00:00+00",
@@ -84,8 +85,9 @@ class JsonInputStorageTests(TestCase):
 
     def test_job_raw_input_roundtrips_through_jsonfield(self):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="42",
+            chat_id=42,
             raw_input=[self.payload],
         )
 
@@ -99,6 +101,7 @@ class JsonInputStorageTests(TestCase):
         from django.utils import timezone
 
         buffer = IntakeBuffer.objects.create(
+            user_id=1,
             bot=self.bot,
             chat_id="42",
             updates=[self.payload],

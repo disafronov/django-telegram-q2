@@ -11,6 +11,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django_q.models import Schedule
+from django_q.tasks import async_task
 
 from ..common.sanitize import sanitize_error
 from . import outputs
@@ -22,6 +23,42 @@ from .sdk import run_bot
 logger = logging.getLogger(__name__)
 
 DELIVERY_TASK_FUNC = "django_telegram_q2.telegram.tasks.telegram_deliver"
+
+
+def _enqueue_next_stage(job_pk: int, *, delivery: bool) -> None:
+    """Enqueue the next ready Job of the same subscriber for a pipeline stage.
+
+    Only the earliest ready Job is picked; the readiness predicates already
+    enforce per-subscriber FIFO, so a stale or repeated call simply finds no
+    eligible Job. The periodic tasks remain the backstop when this immediate
+    hand-off cannot run.
+    """
+    job = Job.objects.filter(pk=job_pk).only("bot_id", "chat_id", "user_id").first()
+    if job is None:
+        return
+    queue = Job.objects.filter(
+        bot_id=job.bot_id,
+        chat_id=job.chat_id,
+        user_id=job.user_id,
+    )
+    queue = queue.ready_for_delivery() if delivery else queue.ready_for_processing()
+    next_pk = queue.order_by("created_at", "id").values_list("pk", flat=True).first()
+    if next_pk is None:
+        return
+    if delivery:
+        async_task(DELIVERY_TASK_FUNC, next_pk)
+    else:
+        async_task(settings.Q2_PROCESSING_FUNC, next_pk)
+
+
+def enqueue_next_processing(job_pk: int) -> None:
+    """Hand the subscriber's next processing-ready Job to Q2."""
+    _enqueue_next_stage(job_pk, delivery=False)
+
+
+def enqueue_next_delivery(job_pk: int) -> None:
+    """Hand the subscriber's next delivery-ready Job to Q2."""
+    _enqueue_next_stage(job_pk, delivery=True)
 
 
 def _manage_webhook_for_bot(bot: Bot) -> bool:
@@ -107,15 +144,15 @@ def telegram_ack(job_id: int) -> None:
     if job is None:
         logger.warning("telegram_ack: job %d not found", job_id)
         return
-    reply_to_message_id = job.reply_to_message_id
-    if reply_to_message_id is None:
+    message_id = job.message_id
+    if message_id is None:
         return
     try:
         run_bot(
             job.bot.telegram_api_token,
             lambda telegram_bot: telegram_bot.set_message_reaction(
-                chat_id=job.reply_target,
-                message_id=reply_to_message_id,
+                chat_id=job.chat_id,
+                message_id=message_id,
                 reaction=[ReactionTypeEmoji(emoji=reaction)],
             ),
         )
@@ -402,11 +439,14 @@ def telegram_deliver(job_pk: int | None = None) -> None:
                 stale_cutoff
             ).update(delivery_started_at=None, updated_at=timezone.now())
 
+            # Delivery follows Job creation order, not processing completion
+            # order: a later Job may have been processed earlier, but the
+            # subscriber still receives responses in the order it sent input.
             next_job = (
                 Job.objects.select_for_update(skip_locked=True)
                 .ready_for_delivery()
                 .select_related("bot")
-                .order_by("processing_finished_at", "id")
+                .order_by("created_at", "id")
                 .first()
             )
             if not next_job:
@@ -418,21 +458,19 @@ def telegram_deliver(job_pk: int | None = None) -> None:
 
     try:
         token = job.bot.telegram_api_token
-        reply_target = job.reply_target
-        reply_to_message_id = job.reply_to_message_id
+        chat_id = job.chat_id
+        message_id = job.message_id
 
         if job.processing_error:
             processing_error = job.processing_error
-            logger.info(
-                "Delivery: job %d — sending error to chat %s", job.pk, reply_target
-            )
+            logger.info("Delivery: job %d — sending error to chat %s", job.pk, chat_id)
 
             async def _send_error(telegram_bot: TelegramBot) -> None:
                 await telegram_bot.send_message(
-                    chat_id=reply_target,
+                    chat_id=chat_id,
                     text=processing_error,
-                    reply_to_message_id=reply_to_message_id,
-                    allow_sending_without_reply=reply_to_message_id is not None,
+                    reply_to_message_id=message_id,
+                    allow_sending_without_reply=message_id is not None,
                 )
 
             run_bot(token, _send_error)
@@ -454,7 +492,7 @@ def telegram_deliver(job_pk: int | None = None) -> None:
                 len(methods),
                 total,
                 cursor,
-                reply_target,
+                chat_id,
             )
 
             if methods:
@@ -488,6 +526,9 @@ def telegram_deliver(job_pk: int | None = None) -> None:
             "Delivery: job %d failed: %s", job.pk, exc, exc_info=settings.DEBUG
         )
         _record_terminal_delivery_failure(job, exc, attempt_count)
+        # A terminal failure ends this subscriber's delivery stage for the Job,
+        # so later Jobs may proceed. A temporary failure above does not.
+        transaction.on_commit(lambda: enqueue_next_delivery(job.pk))
         raise
 
     Job.objects.filter(pk=job.pk).update(
@@ -498,6 +539,7 @@ def telegram_deliver(job_pk: int | None = None) -> None:
         updated_at=timezone.now(),
     )
     logger.info("Delivery: job %d completed", job.pk)
+    transaction.on_commit(lambda: enqueue_next_delivery(job.pk))
 
 
 def _flush_due_buffer(buffer_pk: int) -> None:
