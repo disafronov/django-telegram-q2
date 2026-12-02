@@ -205,7 +205,6 @@ def telegram_ack(job_id: int) -> None:
     acknowledged and does not touch the message. A stale ACK task must not
     revive the reaction after delivery finished.
     """
-    now = timezone.now()
     with transaction.atomic():
         job = (
             Job.objects.select_for_update(skip_locked=True, of=("self",))
@@ -245,7 +244,13 @@ def telegram_ack(job_id: int) -> None:
                     exc_info=settings.DEBUG,
                 )
 
-        Job.objects.filter(pk=job.pk).update(ack_finished_at=now, updated_at=now)
+        # Stamp the completion, not the start: the attempt includes the Bot
+        # API call above.
+        finished_at = timezone.now()
+        Job.objects.filter(pk=job.pk).update(
+            ack_finished_at=finished_at,
+            updated_at=finished_at,
+        )
 
 
 def telegram_setup() -> None:
