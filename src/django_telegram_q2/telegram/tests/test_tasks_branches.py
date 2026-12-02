@@ -25,6 +25,7 @@ def make_update(
     update_id: int,
     *,
     text: str | None = "hello",
+    entities: list[dict] | None = None,
     message_id: int = 7,
     chat_id: int = 123,
     date: int = 1700000000,
@@ -38,7 +39,59 @@ def make_update(
     }
     if text is not None:
         message["text"] = text
+    if entities is not None:
+        message["entities"] = entities
     return Update.model_validate({"update_id": update_id, "message": message})
+
+
+def command_entities(text: str) -> list[dict]:
+    """Return a leading ``bot_command`` entity for the command token of *text*."""
+    token = text.split(" ", 1)[0]
+    return [{"type": "bot_command", "offset": 0, "length": len(token)}]
+
+
+def make_command(
+    update_id: int,
+    *,
+    text: str = "/start",
+    message_id: int = 7,
+    chat_id: int = 123,
+) -> Update:
+    """Build an aiogram Update containing a single bot command message."""
+    return make_update(
+        update_id,
+        text=text,
+        entities=command_entities(text),
+        message_id=message_id,
+        chat_id=chat_id,
+    )
+
+
+def make_callback(
+    update_id: int,
+    *,
+    data: str = "payload",
+    message_id: int = 7,
+    chat_id: int = 123,
+    user_id: int = 7,
+) -> Update:
+    """Build an aiogram Update containing a callback query."""
+    return Update.model_validate(
+        {
+            "update_id": update_id,
+            "callback_query": {
+                "id": f"callback-{update_id}",
+                "from": {"id": user_id, "is_bot": False, "first_name": "Alice"},
+                "chat_instance": "chat-instance",
+                "data": data,
+                "message": {
+                    "chat": {"id": chat_id, "type": "private"},
+                    "message_id": message_id,
+                    "date": 1700000000,
+                },
+            },
+        }
+    )
 
 
 def update_payload(update: Update) -> dict:
@@ -196,19 +249,38 @@ class PipelineTaskBranchTests(TestCase):
     @patch("aiogram.Bot.get_updates", autospec=True)
     def test_ingest_ignores_non_prompt_messages(self, get_updates):
         get_updates.return_value = [
-            make_update(10, text="/start", message_id=7),
-            make_update(11, text="   ", message_id=8),
-            make_update(12, text=None, message_id=9),
-            make_update(13, text="hello", message_id=10),
+            make_update(10, text="   ", message_id=8),
+            make_update(11, text=None, message_id=9),
+            make_update(12, text="hello", message_id=10),
         ]
 
         telegram_ingest()
 
         self.bot.refresh_from_db()
-        self.assertEqual(self.bot.telegram_update_offset, 14)
+        self.assertEqual(self.bot.telegram_update_offset, 13)
         buffer = IntakeBuffer.objects.get()
         self.assertEqual(message_texts(buffer.updates), ["hello"])
         self.assertFalse(Job.objects.exists())
+
+    @patch("aiogram.Bot.get_updates", autospec=True)
+    def test_ingest_accepts_commands_and_callback_queries(self, get_updates):
+        get_updates.return_value = [
+            make_update(10, text="hello", message_id=7),
+            make_command(11, message_id=8),
+            make_callback(12, message_id=9),
+        ]
+
+        telegram_ingest()
+
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_update_offset, 13)
+        jobs = list(Job.objects.order_by("created_at", "id"))
+        self.assertEqual(
+            [job.raw_input[0]["message"]["text"] for job in jobs[:2]],
+            ["hello", "/start"],
+        )
+        self.assertIn("callback_query", jobs[2].raw_input[0])
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True).exists())
 
     @patch("django_telegram_q2.telegram.tasks.logger")
     @patch("aiogram.Bot.get_updates", autospec=True)
