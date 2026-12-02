@@ -168,7 +168,11 @@ def enqueue_next_processing(job_pk: int) -> None:
 
 
 def enqueue_next_delivery(job_pk: int) -> None:
-    """Hand the subscriber's next delivery-ready Job to Q2."""
+    """Hand the subscriber's next delivery stage to Q2.
+
+    A delivery-ready Job is queued directly; a delivery head still waiting for
+    its ACK cleanup gets the missing ``ACK cleanup -> delivery`` chain.
+    """
     _enqueue_next_stage(job_pk, delivery=True)
 
 

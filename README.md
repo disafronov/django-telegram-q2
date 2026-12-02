@@ -77,11 +77,12 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
 - **Encrypted secrets at rest.** Bot API tokens and webhook secrets are stored
   with deterministic AES-SIV encryption (`FIELD_ENCRYPTION_KEY`), while still
   allowing exact-match lookups.
-- **Shipped admin + migrations.** `Bot`/`Job`/`IntakeBuffer` are registered with
-  the admin, including "retry job", "retry delivery" and "rotate webhook secret"
+- **Shipped admin + migrations.** `Bot` and `Job` are registered with the
+  admin, including "retry job", "retry delivery" and "rotate webhook secret"
   actions. `Job` is read-only in the admin except for deletion, which follows
   the standard `delete_job` permission; deleting a Job cascades to its
-  attachments and removes Storage files after commit. Migrations are included.
+  attachments and removes Storage files after commit. `IntakeBuffer` is an
+  internal staging model and is not registered. Migrations are included.
 - **Zero worker assumptions.** The package owns transport and scheduling; you
   implement `process()` and point `Q2_PROCESSING_FUNC` at it.
 
