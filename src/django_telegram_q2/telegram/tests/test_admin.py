@@ -1,3 +1,4 @@
+import json
 from unittest.mock import MagicMock, Mock, patch
 
 from django import forms
@@ -241,7 +242,7 @@ class JobAdminTests(TestCase):
         cls.job = Job.objects.create(
             bot=bot,
             reply_target="123",
-            raw_input="hello",
+            raw_input=[],
         )
 
     def test_job_admin_is_read_only(self):
@@ -344,17 +345,17 @@ class JobAdminTests(TestCase):
     def test_job_admin_preview_methods_handle_empty_values(self):
         admin = JobAdmin(Job, AdminSite())
 
+        self.assertEqual(admin.raw_input_preview(self.job), "")
         self.assertEqual(admin.raw_output_preview(self.job), "")
         self.assertEqual(admin.processing_error_preview(self.job), "")
         self.assertEqual(admin.delivery_error_preview(self.job), "")
 
     def test_job_admin_preview_methods_use_common_truncation(self):
         admin = JobAdmin(Job, AdminSite())
-        self.job.raw_input = "x" * (JOB_PREVIEW_LENGTH + 20)
+        self.job.raw_input = [{"update_id": 1, "text": "x" * (JOB_PREVIEW_LENGTH + 20)}]
 
-        self.assertEqual(
-            admin.raw_input_preview(self.job), preview_text(self.job.raw_input)
-        )
+        expected = preview_text(json.dumps(self.job.raw_input, ensure_ascii=False))
+        self.assertEqual(admin.raw_input_preview(self.job), expected)
 
     @patch("django_telegram_q2.telegram.admin.async_task")
     def test_retry_jobs_resets_and_requeues(self, mock_async):
@@ -364,7 +365,7 @@ class JobAdminTests(TestCase):
         job = Job.objects.create(
             bot=self.job.bot,
             reply_target="retry-job",
-            raw_input="hello",
+            raw_input=[],
             processing_started_at=self.job.created_at,
             processing_error="processing down",
             delivery_error="old delivery down",
@@ -390,7 +391,7 @@ class JobAdminTests(TestCase):
         job = Job.objects.create(
             bot=self.job.bot,
             reply_target="retry-delivery",
-            raw_input="hello",
+            raw_input=[],
             raw_output="some result",
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
@@ -423,7 +424,7 @@ class JobAdminTests(TestCase):
             bot=self.job.bot,
             chat_id=100500,
             message_count=1,
-            text="hello",
+            updates=[],
             last_message_ts=ts,
             last_received_at=timezone.now(),
         )

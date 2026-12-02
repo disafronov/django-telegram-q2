@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from aiogram.exceptions import TelegramServerError
 from aiogram.methods import SendDocument
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, Update
 from django.test import TestCase
 from django.test.utils import override_settings
 
@@ -53,7 +53,7 @@ class TelegramDeliveryTests(TestCase):
             bot=self.bot,
             reply_target="123",
             reply_to_message_id=456,
-            raw_input="hi",
+            raw_input=[],
             raw_output="short response",
             processing_started_at=self.now,
             processing_finished_at=self.now,
@@ -77,7 +77,7 @@ class TelegramDeliveryTests(TestCase):
             bot=self.bot,
             reply_target="123",
             reply_to_message_id=456,
-            raw_input="hi",
+            raw_input=[],
             raw_output="*bold*",
             processing_started_at=self.now,
             processing_finished_at=self.now,
@@ -95,7 +95,7 @@ class TelegramDeliveryTests(TestCase):
             bot=self.bot,
             reply_target="123",
             reply_to_message_id=456,
-            raw_input="hi",
+            raw_input=[],
             raw_output="<b>bold</b>",
             processing_started_at=self.now,
             processing_finished_at=self.now,
@@ -108,14 +108,28 @@ class TelegramDeliveryTests(TestCase):
             send_document, job, "<b>bold</b>", f"response-{job.pk}.html"
         )
 
-    def test_accept_message_without_message_id(self):
+    def test_accept_message_stores_native_update(self):
         from ..intake import accept_telegram_message
 
-        buffer = accept_telegram_message(
-            self.bot, "999", None, 1700000000, "no-message-id"
+        update = Update.model_validate(
+            {
+                "update_id": 100,
+                "message": {
+                    "message_id": 456,
+                    "date": 1700000000,
+                    "chat": {"id": 999, "type": "private"},
+                    "text": "stored",
+                },
+            }
         )
-        self.assertIsNone(buffer.reply_to_message_id)
-        self.assertEqual(buffer.text, "no-message-id")
+
+        buffer = accept_telegram_message(self.bot, update.message, update)
+
+        self.assertEqual(buffer.reply_to_message_id, 456)
+        self.assertEqual(
+            [Update.model_validate(item) for item in buffer.updates],
+            [update],
+        )
 
     @patch("aiogram.Bot.send_document", autospec=True)
     @patch("aiogram.Bot.send_message", autospec=True)
@@ -127,7 +141,7 @@ class TelegramDeliveryTests(TestCase):
             bot=self.bot,
             reply_target="123",
             reply_to_message_id=456,
-            raw_input="hi",
+            raw_input=[],
             raw_output=output,
             processing_started_at=self.now,
             processing_finished_at=self.now,
@@ -144,7 +158,7 @@ class TelegramDeliveryTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hi",
+            raw_input=[],
             raw_output="output",
             processing_started_at=self.now,
             processing_finished_at=self.now,
@@ -177,7 +191,7 @@ class TelegramDeliveryTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hi",
+            raw_input=[],
             processing_started_at=self.now,
         )
 
@@ -196,7 +210,7 @@ class TelegramDeliveryTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="done",
+            raw_input=[],
             raw_output="done",
             processing_started_at=self.now,
             processing_finished_at=self.now,
@@ -220,7 +234,7 @@ class TelegramDeliveryTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hi",
+            raw_input=[],
             raw_output="output",
             processing_started_at=self.now,
             processing_finished_at=self.now,
@@ -240,7 +254,7 @@ class TelegramDeliveryTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hi",
+            raw_input=[],
             raw_output="output",
             processing_started_at=self.now,
             processing_finished_at=self.now,
@@ -260,7 +274,7 @@ class TelegramDeliveryTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hi",
+            raw_input=[],
             raw_output="output",
             processing_error="Something went wrong",
             processing_started_at=self.now,
@@ -285,7 +299,7 @@ class TelegramDeliveryTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hi",
+            raw_input=[],
             raw_output="output",
             processing_started_at=self.now,
             processing_finished_at=self.now,

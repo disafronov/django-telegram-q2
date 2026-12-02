@@ -10,7 +10,7 @@ from django.views.decorators.http import require_POST
 
 from .intake import accept_telegram_update
 from .models import Bot
-from .updates import extract_prompt
+from .updates import extract_message
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ def webhook(request: HttpRequest) -> HttpResponse:
     except ValueError:
         return HttpResponse("ok")
 
-    if extract_prompt(update) is None:
+    if extract_message(update) is None:
         return HttpResponse("ok")
 
     secret = request.META.get(_SECRET_TOKEN_HEADER)
