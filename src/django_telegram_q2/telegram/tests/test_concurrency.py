@@ -16,8 +16,9 @@ from django.db import connection, transaction
 from django.test import TransactionTestCase
 from django.utils import timezone
 
+from .. import admin as admin_module
 from ..admin import JobAdmin
-from ..intake import _flush_intake, _lock_subscriber_tail
+from ..intake import _flush_intake, _lock_subscriber_tail, accept_telegram_update
 from ..models import Bot, IntakeBuffer, Job
 from ..tasks import telegram_deliver
 from ..worker import Worker
@@ -559,3 +560,355 @@ class ConcurrentAckTests(TransactionTestCase):
 
         _SilentWorker(seen).run(job_pk=job.pk)
         self.assertEqual(seen, [self.bot.pk])
+
+
+def intake_message(
+    update_id: int,
+    *,
+    text: str,
+    chat_id: int = 1,
+    user_id: int = 1,
+    message_id: int | None = None,
+) -> Any:
+    """Build a plain text update for the intake race tests."""
+    from aiogram.types import Update
+
+    return Update.model_validate(
+        {
+            "update_id": update_id,
+            "message": {
+                "message_id": message_id if message_id is not None else update_id,
+                "date": 1700000000,
+                "chat": {"id": chat_id, "type": "private"},
+                "from": {"id": user_id, "is_bot": False, "first_name": "Alice"},
+                "text": text,
+            },
+        }
+    )
+
+
+def intake_command(
+    update_id: int,
+    *,
+    text: str = "/start",
+    chat_id: int = 1,
+    user_id: int = 1,
+) -> Any:
+    """Build a bot command update for the intake race tests."""
+    from aiogram.types import Update
+
+    token = text.split(" ", 1)[0]
+    return Update.model_validate(
+        {
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id,
+                "date": 1700000000,
+                "chat": {"id": chat_id, "type": "private"},
+                "from": {"id": user_id, "is_bot": False, "first_name": "Alice"},
+                "text": text,
+                "entities": [
+                    {"type": "bot_command", "offset": 0, "length": len(token)}
+                ],
+            },
+        }
+    )
+
+
+def intake_callback(
+    update_id: int,
+    *,
+    data: str = "payload",
+    chat_id: int = 1,
+    user_id: int = 1,
+    message_id: int = 1,
+) -> Any:
+    """Build a callback query update for the intake race tests."""
+    from aiogram.types import Update
+
+    return Update.model_validate(
+        {
+            "update_id": update_id,
+            "callback_query": {
+                "id": f"callback-{update_id}",
+                "from": {"id": user_id, "is_bot": False, "first_name": "Alice"},
+                "chat_instance": "chat-instance",
+                "data": data,
+                "message": {
+                    "chat": {"id": chat_id, "type": "private"},
+                    "message_id": message_id,
+                    "date": 1700000000,
+                },
+            },
+        }
+    )
+
+
+def job_event_kinds() -> list[list[str]]:
+    """Return the stored event kind of every Job in creation order."""
+    kinds: list[list[str]] = []
+    for job in Job.objects.order_by("created_at", "id"):
+        payloads = []
+        for payload in job.raw_input:
+            if "callback_query" in payload:
+                payloads.append("callback_query")
+            elif "message" in payload:
+                payloads.append(payload["message"].get("text", ""))
+            else:  # pragma: no cover - diagnostics for unexpected payloads
+                payloads.append("unknown")
+        kinds.append(payloads)
+    return kinds
+
+
+@skipUnless(connection.vendor == "postgresql", "row locks require PostgreSQL")
+class ConcurrentIntakeTests(TransactionTestCase):
+    """Direct events share the open buffer row as the per-subscriber lock."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="intake-race-bot",
+            telegram_api_token="telegram-token",
+            telegram_usernames=["RaceBot"],
+        )
+
+    def start(self, target, errors: list[BaseException]) -> threading.Thread:
+        def wrapper() -> None:
+            try:
+                target()
+            except BaseException as exc:  # pragma: no cover - diagnostics
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=wrapper)
+        thread.start()
+        return thread
+
+    def test_command_waits_for_a_concurrent_first_buffer(self):
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        accepted: dict[str, bool] = {}
+
+        def earlier() -> None:
+            # The buffer row stays uncommitted, so the command cannot see it
+            # but must still be serialized behind it by the unique index.
+            with transaction.atomic():
+                accept_telegram_update(
+                    self.bot,
+                    intake_message(100, text="first"),
+                )
+                entered.set()
+                release.wait(10)
+
+        def later() -> None:
+            accepted["value"] = accept_telegram_update(
+                self.bot,
+                intake_command(101),
+            )
+
+        holder = self.start(earlier, errors)
+        self.assertTrue(entered.wait(10))
+        contender = self.start(later, errors)
+        time.sleep(0.3)
+        self.assertEqual(accepted, {})
+        self.assertFalse(Job.objects.exists())
+
+        release.set()
+        holder.join(10)
+        contender.join(10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(accepted, {"value": True})
+        self.assertEqual(
+            job_event_kinds(),
+            [["first"], ["/start"]],
+        )
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True).exists())
+
+    def test_callback_query_waits_for_a_concurrent_first_buffer(self):
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        accepted: dict[str, bool] = {}
+
+        def earlier() -> None:
+            with transaction.atomic():
+                accept_telegram_update(
+                    self.bot,
+                    intake_message(100, text="first"),
+                )
+                entered.set()
+                release.wait(10)
+
+        def later() -> None:
+            accepted["value"] = accept_telegram_update(
+                self.bot,
+                intake_callback(101),
+            )
+
+        holder = self.start(earlier, errors)
+        self.assertTrue(entered.wait(10))
+        contender = self.start(later, errors)
+        time.sleep(0.3)
+        self.assertEqual(accepted, {})
+
+        release.set()
+        holder.join(10)
+        contender.join(10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(accepted, {"value": True})
+        self.assertEqual(
+            job_event_kinds(),
+            [["first"], ["callback_query"]],
+        )
+
+    def test_two_direct_events_keep_creation_order(self):
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        def earlier() -> None:
+            with transaction.atomic():
+                accept_telegram_update(
+                    self.bot,
+                    intake_callback(100, data="first"),
+                )
+                entered.set()
+                release.wait(10)
+
+        def later() -> None:
+            accept_telegram_update(
+                self.bot,
+                intake_callback(101, data="second"),
+            )
+
+        holder = self.start(earlier, errors)
+        self.assertTrue(entered.wait(10))
+        contender = self.start(later, errors)
+        time.sleep(0.3)
+        # The first transaction holds the subscriber's intake row; the second
+        # event is not committed ahead of it.
+        self.assertFalse(Job.objects.exists())
+
+        release.set()
+        holder.join(10)
+        contender.join(10)
+
+        self.assertEqual(errors, [])
+        jobs = list(Job.objects.order_by("created_at", "id"))
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(
+            [job.raw_input[0]["callback_query"]["data"] for job in jobs],
+            ["first", "second"],
+        )
+
+    def test_direct_event_waits_for_a_concurrent_buffer_flush(self):
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        accepted: dict[str, bool] = {}
+
+        def flush_holder() -> None:
+            # The open buffer is created first, then locked by the flush.
+            accept_telegram_update(self.bot, intake_message(100, text="first"))
+            with transaction.atomic():
+                buffer = IntakeBuffer.objects.select_for_update().get(
+                    flushed_at__isnull=True
+                )
+                _flush_intake(buffer)
+                entered.set()
+                release.wait(10)
+
+        def later() -> None:
+            accepted["value"] = accept_telegram_update(
+                self.bot,
+                intake_command(101),
+            )
+
+        holder = self.start(flush_holder, errors)
+        self.assertTrue(entered.wait(10))
+        contender = self.start(later, errors)
+        time.sleep(0.3)
+        self.assertEqual(accepted, {})
+
+        release.set()
+        holder.join(10)
+        contender.join(10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(accepted, {"value": True})
+        self.assertEqual(
+            job_event_kinds(),
+            [["first"], ["/start"]],
+        )
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True).exists())
+
+    def test_direct_event_waits_for_an_admin_reset(self):
+        historical = Job.objects.create(
+            bot=self.bot,
+            chat_id=1,
+            user_id=1,
+            message_id=1,
+            raw_input=[],
+            raw_output=[],
+            ack_finished_at=timezone.now(),
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        admin_done = threading.Event()
+        errors: list[BaseException] = []
+        accepted: dict[str, bool] = {}
+
+        def run_admin() -> None:
+            try:
+                admin = JobAdmin(Job, AdminSite())
+                admin.message_user = MagicMock()
+                admin.retry_jobs(
+                    MagicMock(),
+                    Job.objects.filter(pk=historical.pk),
+                )
+                admin_done.set()
+            finally:
+                connection.close()
+
+        real_lock = admin_module._lock_subscriber_jobs
+
+        def blocking_lock(subscribers):
+            locked = real_lock(subscribers)
+            entered.set()
+            release.wait(10)
+            return locked
+
+        def later() -> None:
+            accepted["value"] = accept_telegram_update(
+                self.bot,
+                intake_command(101),
+            )
+
+        with patch.object(admin_module, "_lock_subscriber_jobs", blocking_lock):
+            admin_thread = threading.Thread(target=run_admin)
+            admin_thread.start()
+            self.assertTrue(entered.wait(10))
+
+            contender = self.start(later, errors)
+            time.sleep(0.3)
+            # The tail Job is locked by the admin action, so the new Job cannot
+            # be created while the reset is in flight.
+            self.assertEqual(accepted, {})
+            self.assertEqual(Job.objects.count(), 1)
+
+            release.set()
+            admin_thread.join(10)
+            contender.join(10)
+
+        self.assertTrue(admin_done.is_set())
+        self.assertEqual(errors, [])
+        self.assertEqual(accepted, {"value": True})
+        # The historical Job stays in place; the new Job is appended after it.
+        self.assertEqual(job_event_kinds(), [[], ["/start"]])
+        historical.refresh_from_db()
+        self.assertIsNone(historical.processing_started_at)
