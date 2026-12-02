@@ -247,7 +247,8 @@ class JobAdmin(admin.ModelAdmin):
             level=messages.SUCCESS,
         )
 
-    # Prevent create and edit; deletion is allowed and cascades to attachments.
+    # Prevent create and edit; deletion follows the standard Django permission
+    # check and cascades to attachments.
     def has_add_permission(self, _request: HttpRequest) -> bool:
         return False
 
@@ -257,10 +258,3 @@ class JobAdmin(admin.ModelAdmin):
         obj: Job | None = None,
     ) -> bool:
         return False
-
-    def has_delete_permission(
-        self,
-        _request: HttpRequest,
-        obj: Job | None = None,
-    ) -> bool:
-        return True

@@ -5,6 +5,7 @@ from django import forms
 from django.conf import settings
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.core.files.base import ContentFile
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
@@ -251,11 +252,22 @@ class JobAdminTests(TestCase):
 
     def test_job_admin_is_read_only_except_for_delete(self):
         admin = JobAdmin(Job, AdminSite())
-        request = MagicMock()
 
-        self.assertFalse(admin.has_add_permission(request))
-        self.assertFalse(admin.has_change_permission(request, self.job))
-        self.assertTrue(admin.has_delete_permission(request, self.job))
+        class _Request:
+            def __init__(self, permissions):
+                self.user = self
+                self._permissions = set(permissions)
+
+            def has_perm(self, permission):
+                return permission in self._permissions
+
+        allowed = _Request({"telegram.delete_job"})
+        denied = _Request(set())
+
+        self.assertFalse(admin.has_add_permission(allowed))
+        self.assertFalse(admin.has_change_permission(allowed, self.job))
+        self.assertTrue(admin.has_delete_permission(allowed, self.job))
+        self.assertFalse(admin.has_delete_permission(denied, self.job))
 
     def test_job_admin_exposes_retry_actions(self):
         admin = JobAdmin(Job, AdminSite())
@@ -605,3 +617,56 @@ class JobAdminDeletionTests(TestCase):
         self.assertFalse(Job.objects.filter(pk=job.pk).exists())
         self.assertFalse(JobAttachment.objects.filter(pk=attachment.pk).exists())
         self.assertFalse(get_attachment_storage().exists(name))
+
+
+class JobAdminDeletePermissionTests(TestCase):
+    """Deletion uses the standard Django Admin permission checks."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(
+            name="admin-delete-permission-bot",
+            telegram_api_token="telegram-token",
+        )
+        cls.delete_permission = Permission.objects.get(
+            content_type__app_label="telegram",
+            codename="delete_job",
+        )
+
+    def _user(self, username: str, *, can_delete: bool):
+        user = get_user_model().objects.create_user(
+            username=username,
+            password="password",
+            is_staff=True,
+        )
+        if can_delete:
+            user.user_permissions.add(self.delete_permission)
+        return user
+
+    def _job(self) -> Job:
+        return Job.objects.create(
+            bot=self.bot,
+            reply_target="123",
+            raw_input=[],
+        )
+
+    def _delete_url(self, job: Job) -> str:
+        return reverse("admin:telegram_job_delete", args=[job.pk])
+
+    def test_staff_user_with_delete_permission_can_delete_job(self):
+        self.client.force_login(self._user("job-deleter", can_delete=True))
+        job = self._job()
+
+        response = self.client.post(self._delete_url(job), {"post": "yes"})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Job.objects.filter(pk=job.pk).exists())
+
+    def test_staff_user_without_delete_permission_cannot_delete_job(self):
+        self.client.force_login(self._user("job-viewer", can_delete=False))
+        job = self._job()
+
+        response = self.client.post(self._delete_url(job), {"post": "yes"})
+
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(Job.objects.filter(pk=job.pk).exists())
