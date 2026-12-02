@@ -1,0 +1,858 @@
+"""Tests for native method serialization and attachment storage."""
+
+from __future__ import annotations
+
+import os
+import shutil
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import aiogram.methods as methods_module
+from aiogram.client.default import Default
+from aiogram.methods import (
+    SendDocument,
+    SendMediaGroup,
+    SendMessage,
+    SendPhoto,
+)
+from aiogram.types import (
+    BufferedInputFile,
+    FSInputFile,
+    InputMediaDocument,
+    InputMediaPhoto,
+    URLInputFile,
+)
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.files.base import ContentFile
+from django.db import IntegrityError, transaction
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from pydantic import ValidationError as PydanticValidationError
+
+from .. import outputs
+from ..attachments import get_attachment_backend, read_attachment_content
+from ..models import Bot, Job, JobAttachment, attachment_upload_path
+from ..signals import attachment_on_delete
+from ..storage import ConfiguredStorage, get_attachment_storage
+
+
+def method_payload(method) -> dict:
+    """Serialize a TelegramMethod for storage in Job.raw_output."""
+    from aiogram.utils.serialization import deserialize_telegram_object
+
+    return deserialize_telegram_object(method).data
+
+
+def storage_files() -> list[str]:
+    """Return all physical files below the test MEDIA_ROOT."""
+    result: list[str] = []
+    for root, _dirs, filenames in os.walk(settings.MEDIA_ROOT):
+        for filename in filenames:
+            result.append(os.path.join(root, filename))
+    return result
+
+
+class AttachmentTestCase(TestCase):
+    def setUp(self):
+        shutil.rmtree(settings.MEDIA_ROOT, ignore_errors=True)
+        os.makedirs(settings.MEDIA_ROOT, exist_ok=True)
+        self.bot = Bot.objects.create(
+            name="output-bot",
+            telegram_api_token="123456:ABC-DEF1234abcdef",
+        )
+        self.job = Job.objects.create(
+            bot=self.bot,
+            reply_target="123",
+            raw_input=[],
+            processing_started_at=timezone.now(),
+        )
+
+
+class MethodRegistryTests(AttachmentTestCase):
+    def test_registry_contains_concrete_methods(self):
+        registry = outputs.build_method_registry()
+
+        self.assertIs(registry["sendMessage"], SendMessage)
+        self.assertIs(registry["sendDocument"], SendDocument)
+        self.assertNotIn("TelegramMethod", registry)
+        self.assertGreater(len(registry), 100)
+
+    def test_registry_skips_invalid_entries(self):
+        class NotAMethod:
+            pass
+
+        class BadApiMethod(methods_module.TelegramMethod[bool]):
+            __returning__ = bool
+            __api_method__ = 123
+
+        with (
+            patch.object(
+                methods_module,
+                "__all__",
+                [
+                    "SendMessage",
+                    "NotAType",
+                    "NotAMethod",
+                    "BadApiMethod",
+                    "TelegramMethod",
+                ],
+            ),
+            patch.object(methods_module, "NotAType", "not-a-type", create=True),
+            patch.object(methods_module, "NotAMethod", NotAMethod, create=True),
+            patch.object(methods_module, "BadApiMethod", BadApiMethod, create=True),
+        ):
+            registry = outputs.build_method_registry()
+
+        self.assertEqual(set(registry), {"sendMessage"})
+
+
+class SerializeMethodsTests(AttachmentTestCase):
+    def test_empty_method_list(self):
+        serialized, files = outputs.serialize_methods([])
+
+        self.assertEqual(serialized, [])
+        self.assertEqual(files, {})
+
+    def test_serializes_method_and_buffered_file(self):
+        serialized, files = outputs.serialize_methods(
+            [
+                SendMessage(chat_id=123, text="hello"),
+                SendDocument(
+                    chat_id=123,
+                    document=BufferedInputFile(b"payload", filename="file.txt"),
+                ),
+            ]
+        )
+
+        self.assertEqual(
+            [item["method"] for item in serialized],
+            ["sendMessage", "sendDocument"],
+        )
+        self.assertEqual(len(files), 1)
+        attach_id, file_obj = next(iter(files.items()))
+        self.assertIn(f"attach://{attach_id}", serialized[1]["document"])
+        self.assertEqual(file_obj.data, b"payload")
+
+    def test_rejects_non_method(self):
+        with self.assertRaisesRegex(TypeError, "TelegramMethod"):
+            outputs.serialize_methods(["not-a-method"])
+
+    def test_rejects_fs_input_file(self):
+        path = os.path.join(settings.MEDIA_ROOT, "source.txt")
+        with open(path, "wb") as handle:
+            handle.write(b"source")
+
+        with self.assertRaisesRegex(TypeError, "FSInputFile"):
+            outputs.serialize_methods(
+                [SendDocument(chat_id=123, document=FSInputFile(path))]
+            )
+
+    def test_rejects_url_input_file(self):
+        with self.assertRaisesRegex(TypeError, "URLInputFile"):
+            outputs.serialize_methods(
+                [
+                    SendDocument(
+                        chat_id=123,
+                        document=URLInputFile("https://example.com/file.bin"),
+                    )
+                ]
+            )
+
+    def test_rejects_custom_buffered_input_file_subclass(self):
+        class CustomBuffered(BufferedInputFile):
+            pass
+
+        with self.assertRaisesRegex(TypeError, "BufferedInputFile"):
+            outputs.serialize_methods(
+                [
+                    SendDocument(
+                        chat_id=123,
+                        document=CustomBuffered(b"x", filename="x.txt"),
+                    )
+                ]
+            )
+
+    def test_rejects_non_dict_dumped_data(self):
+        with patch.object(
+            outputs,
+            "deserialize_telegram_object",
+            return_value=SimpleNamespace(data=[], files={}),
+        ):
+            with self.assertRaisesRegex(TypeError, "non-dict"):
+                outputs.serialize_methods([SendMessage(chat_id=1, text="x")])
+
+    def test_rejects_method_name_mismatch(self):
+        with patch.object(
+            outputs,
+            "deserialize_telegram_object",
+            return_value=SimpleNamespace(data={"method": "sendPhoto"}, files={}),
+        ):
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                outputs.serialize_methods([SendMessage(chat_id=1, text="x")])
+
+    def test_rejects_duplicate_attachment_ids(self):
+        file_obj = BufferedInputFile(b"x", filename="x.txt")
+        dumped = SimpleNamespace(
+            data={"method": "sendDocument"},
+            files={"same": file_obj},
+        )
+
+        with patch.object(outputs, "deserialize_telegram_object", return_value=dumped):
+            with self.assertRaisesRegex(ValueError, "Duplicate attachment"):
+                outputs.serialize_methods(
+                    [
+                        SendDocument(chat_id=1, document=file_obj),
+                        SendDocument(chat_id=1, document=file_obj),
+                    ]
+                )
+
+
+class StoreResultDatabaseTests(AttachmentTestCase):
+    def test_stores_output_and_attachments(self):
+        self.job.delivery_cursor = 2
+        self.job.save(update_fields=["delivery_cursor"])
+        outputs.store_result(
+            self.job,
+            [
+                SendMessage(chat_id=123, text="hello"),
+                SendDocument(
+                    chat_id=123,
+                    document=BufferedInputFile(b"payload", filename="file.txt"),
+                ),
+            ],
+        )
+
+        self.job.refresh_from_db()
+        self.assertEqual(
+            [item["method"] for item in self.job.raw_output],
+            [
+                "sendMessage",
+                "sendDocument",
+            ],
+        )
+        self.assertEqual(self.job.delivery_cursor, 0)
+        self.assertIsNotNone(self.job.processing_finished_at)
+        self.assertIsNone(self.job.processing_error)
+
+        attachment = JobAttachment.objects.get(job=self.job)
+        self.assertEqual(attachment.filename, "file.txt")
+        self.assertEqual(attachment.content, b"payload")
+        self.assertEqual(attachment.file, "")
+
+    def test_empty_operations_store_empty_list(self):
+        outputs.store_result(self.job, [])
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.raw_output, [])
+        self.assertFalse(JobAttachment.objects.exists())
+
+    def test_empty_buffered_content_is_preserved(self):
+        outputs.store_result(
+            self.job,
+            [
+                SendDocument(
+                    chat_id=123,
+                    document=BufferedInputFile(b"", filename="empty.txt"),
+                )
+            ],
+        )
+
+        attachment = JobAttachment.objects.get(job=self.job)
+        self.assertEqual(attachment.content, b"")
+        self.assertIsNotNone(attachment.content)
+        self.assertEqual(attachment.filename, "empty.txt")
+
+    def test_replaces_previous_attachments(self):
+        old = JobAttachment.objects.create(
+            job=self.job,
+            attach_id="old",
+            filename="old.txt",
+            content=b"old",
+            file="",
+        )
+        self.job.raw_output = [method_payload(SendMessage(chat_id=1, text="old"))]
+        self.job.processing_finished_at = timezone.now()
+        self.job.save(update_fields=["raw_output", "processing_finished_at"])
+
+        outputs.store_result(
+            self.job,
+            [
+                SendDocument(
+                    chat_id=123,
+                    document=BufferedInputFile(b"new", filename="new.txt"),
+                )
+            ],
+        )
+
+        self.assertFalse(JobAttachment.objects.filter(pk=old.pk).exists())
+        self.assertEqual(JobAttachment.objects.get(job=self.job).content, b"new")
+
+    def test_database_rollback_leaves_no_attachments(self):
+        with patch.object(
+            outputs, "_persist_result", side_effect=RuntimeError("db down")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "db down"):
+                outputs.store_result(
+                    self.job,
+                    [
+                        SendDocument(
+                            chat_id=123,
+                            document=BufferedInputFile(b"x", filename="x.txt"),
+                        )
+                    ],
+                )
+
+        self.assertFalse(JobAttachment.objects.exists())
+        self.job.refresh_from_db()
+        self.assertIsNone(self.job.raw_output)
+        self.assertIsNone(self.job.processing_finished_at)
+
+    def test_store_error_clears_result_and_attachment(self):
+        JobAttachment.objects.create(
+            job=self.job,
+            attach_id="old",
+            filename="old.txt",
+            content=b"old",
+            file="",
+        )
+        self.job.raw_output = [method_payload(SendMessage(chat_id=1, text="old"))]
+        self.job.processing_finished_at = timezone.now()
+        self.job.delivery_cursor = 1
+        self.job.save(
+            update_fields=["raw_output", "processing_finished_at", "delivery_cursor"]
+        )
+
+        outputs.store_error(self.job, "failed with 123456:AAAAAAAAAAAAAAAAAAAA")
+
+        self.job.refresh_from_db()
+        self.assertIsNone(self.job.raw_output)
+        self.assertEqual(self.job.delivery_cursor, 0)
+        self.assertFalse(JobAttachment.objects.filter(job=self.job).exists())
+        self.assertIn("***", self.job.processing_error)
+        self.assertIsNotNone(self.job.processing_finished_at)
+
+    def test_invalid_backend_is_rejected(self):
+        with override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="invalid"):
+            with self.assertRaisesRegex(ValueError, "must be one of"):
+                outputs.store_result(self.job, [])
+
+
+class StoreResultStorageTests(AttachmentTestCase):
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_stores_file_in_configured_storage(self):
+        outputs.store_result(
+            self.job,
+            [
+                SendDocument(
+                    chat_id=123,
+                    document=BufferedInputFile(b"storage-payload", filename="file.txt"),
+                )
+            ],
+        )
+
+        attachment = JobAttachment.objects.get(job=self.job)
+        self.assertIsNone(attachment.content)
+        self.assertTrue(attachment.file)
+        self.assertEqual(read_attachment_content(attachment), b"storage-payload")
+        self.assertEqual(attachment.filename, "file.txt")
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_restores_nested_media_group_from_storage(self):
+        outputs.store_result(
+            self.job,
+            [
+                SendMediaGroup(
+                    chat_id=123,
+                    media=[
+                        InputMediaDocument(
+                            media=BufferedInputFile(b"document", filename="doc.txt")
+                        ),
+                        InputMediaPhoto(
+                            media=BufferedInputFile(b"photo", filename="photo.jpg")
+                        ),
+                    ],
+                )
+            ],
+        )
+
+        restored = outputs.restore_methods(self.job)
+
+        self.assertEqual(restored[0].media[0].media.data, b"document")
+        self.assertEqual(restored[0].media[1].media.data, b"photo")
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_empty_file_is_stored(self):
+        outputs.store_result(
+            self.job,
+            [
+                SendDocument(
+                    chat_id=123,
+                    document=BufferedInputFile(b"", filename="empty.txt"),
+                )
+            ],
+        )
+
+        attachment = JobAttachment.objects.get(job=self.job)
+        self.assertIsNone(attachment.content)
+        self.assertEqual(read_attachment_content(attachment), b"")
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_storage_without_assigned_name_is_rejected(self):
+        with patch.object(ConfiguredStorage, "save", return_value=None):
+            with self.assertRaisesRegex(ValueError, "did not assign a file name"):
+                outputs.store_result(
+                    self.job,
+                    [
+                        SendDocument(
+                            chat_id=123,
+                            document=BufferedInputFile(b"x", filename="x.txt"),
+                        )
+                    ],
+                )
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_storage_compensation_removes_new_files(self):
+        with patch.object(
+            outputs, "_persist_result", side_effect=RuntimeError("db down")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "db down"):
+                outputs.store_result(
+                    self.job,
+                    [
+                        SendDocument(
+                            chat_id=123,
+                            document=BufferedInputFile(b"x", filename="x.txt"),
+                        )
+                    ],
+                )
+
+        self.assertFalse(JobAttachment.objects.exists())
+        self.assertEqual(storage_files(), [])
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_storage_compensation_failure_is_logged(self):
+        with (
+            patch.object(
+                outputs,
+                "_persist_result",
+                side_effect=RuntimeError("db down"),
+            ),
+            patch.object(
+                ConfiguredStorage,
+                "delete",
+                side_effect=RuntimeError("storage down"),
+            ),
+            self.assertLogs("django_telegram_q2.telegram.outputs", "WARNING") as logs,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "db down"):
+                outputs.store_result(
+                    self.job,
+                    [
+                        SendDocument(
+                            chat_id=123,
+                            document=BufferedInputFile(b"x", filename="x.txt"),
+                        )
+                    ],
+                )
+
+        self.assertIn("Failed to clean up attachment file", logs.output[0])
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_previous_storage_file_is_deleted_on_rereun(self):
+        old = JobAttachment(
+            job=self.job,
+            attach_id="old",
+            filename="old.txt",
+            content=None,
+        )
+        old.file.save("old.txt", ContentFile(b"old"), save=True)
+        old_name = old.file.name
+
+        with self.captureOnCommitCallbacks(execute=True):
+            outputs.store_result(
+                self.job,
+                [
+                    SendDocument(
+                        chat_id=123,
+                        document=BufferedInputFile(b"new", filename="new.txt"),
+                    )
+                ],
+            )
+
+        self.assertFalse(get_attachment_storage().exists(old_name))
+        self.assertFalse(JobAttachment.objects.filter(pk=old.pk).exists())
+
+
+class RestoreMethodsTests(AttachmentTestCase):
+    def test_none_output_restores_empty_list(self):
+        self.assertIsNone(self.job.raw_output)
+        self.assertEqual(outputs.restore_methods(self.job), [])
+
+    def test_non_list_output_is_rejected(self):
+        self.job.raw_output = "legacy"
+        self.job.processing_finished_at = timezone.now()
+        self.job.save(update_fields=["raw_output", "processing_finished_at"])
+
+        with self.assertRaisesRegex(ValueError, "not a serialized list"):
+            outputs.restore_methods(self.job)
+
+    def test_non_dict_payload_is_rejected(self):
+        self.job.raw_output = ["legacy"]
+        self.job.processing_finished_at = timezone.now()
+        self.job.save(update_fields=["raw_output", "processing_finished_at"])
+
+        with self.assertRaisesRegex(ValueError, "must be a dict"):
+            outputs.restore_methods(self.job)
+
+    def test_missing_method_name_is_rejected(self):
+        self.job.raw_output = [{"chat_id": 1}]
+        self.job.processing_finished_at = timezone.now()
+        self.job.save(update_fields=["raw_output", "processing_finished_at"])
+
+        with self.assertRaisesRegex(ValueError, "missing its method name"):
+            outputs.restore_methods(self.job)
+
+    def test_unknown_method_is_rejected(self):
+        self.job.raw_output = [{"method": "unknownMethod"}]
+        self.job.processing_finished_at = timezone.now()
+        self.job.save(update_fields=["raw_output", "processing_finished_at"])
+
+        with self.assertRaisesRegex(ValueError, "Unknown aiogram method"):
+            outputs.restore_methods(self.job)
+
+    def test_missing_attachment_is_rejected(self):
+        self.job.raw_output = [
+            {
+                "method": "sendDocument",
+                "chat_id": 1,
+                "document": "attach://missing",
+            }
+        ]
+        self.job.processing_finished_at = timezone.now()
+        self.job.save(update_fields=["raw_output", "processing_finished_at"])
+
+        with self.assertRaisesRegex(ValueError, "Missing attachment"):
+            outputs.restore_methods(self.job)
+
+    def test_invalid_method_payload_raises_validation_error(self):
+        self.job.raw_output = [{"method": "sendMessage"}]
+        self.job.processing_finished_at = timezone.now()
+        self.job.save(update_fields=["raw_output", "processing_finished_at"])
+
+        with self.assertRaises(PydanticValidationError):
+            outputs.restore_methods(self.job)
+
+    def test_restores_nested_media_group_files(self):
+        outputs.store_result(
+            self.job,
+            [
+                SendMediaGroup(
+                    chat_id=123,
+                    media=[
+                        InputMediaDocument(
+                            media=BufferedInputFile(b"document", filename="doc.txt"),
+                            caption="Document ✅",
+                        ),
+                        InputMediaPhoto(
+                            media=BufferedInputFile(b"photo", filename="photo.jpg"),
+                            caption="Photo",
+                        ),
+                    ],
+                )
+            ],
+        )
+
+        restored = outputs.restore_methods(self.job)
+
+        self.assertEqual(len(restored), 1)
+        media = restored[0].media
+        self.assertEqual(media[0].media.data, b"document")
+        self.assertEqual(media[0].media.filename, "doc.txt")
+        self.assertEqual(media[1].media.data, b"photo")
+        self.assertEqual(media[1].media.filename, "photo.jpg")
+
+    def test_restores_file_id_and_url_strings_without_attachments(self):
+        outputs.store_result(
+            self.job,
+            [
+                SendDocument(chat_id=123, document="file-id"),
+                SendPhoto(chat_id=123, photo="https://example.com/photo.jpg"),
+            ],
+        )
+
+        restored = outputs.restore_methods(self.job)
+
+        self.assertEqual(restored[0].document, "file-id")
+        self.assertEqual(restored[1].photo, "https://example.com/photo.jpg")
+        self.assertFalse(JobAttachment.objects.filter(job=self.job).exists())
+
+    def test_restores_aiogram_defaults(self):
+        outputs.store_result(
+            self.job,
+            [SendMessage(chat_id=123, text="plain")],
+        )
+
+        restored = outputs.restore_methods(self.job)
+
+        self.assertIsInstance(restored[0].parse_mode, Default)
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_restores_storage_attachment(self):
+        outputs.store_result(
+            self.job,
+            [
+                SendDocument(
+                    chat_id=123,
+                    document=BufferedInputFile(b"stored", filename="stored.txt"),
+                )
+            ],
+        )
+
+        restored = outputs.restore_methods(self.job)
+
+        self.assertEqual(restored[0].document.data, b"stored")
+        self.assertEqual(restored[0].document.filename, "stored.txt")
+
+
+class AttachmentModelTests(AttachmentTestCase):
+    def test_clean_requires_exactly_one_storage_field(self):
+        attachment = JobAttachment(job=self.job, attach_id="x", filename="x.txt")
+        with self.assertRaises(ValidationError):
+            attachment.full_clean()
+
+        attachment.content = b""
+        attachment.full_clean()
+
+        attachment.file.name = "x.txt"
+        with self.assertRaises(ValidationError):
+            attachment.full_clean()
+
+        attachment.content = None
+        attachment.full_clean()
+
+    def test_database_constraint_requires_exactly_one_storage_field(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            JobAttachment.objects.create(
+                job=self.job,
+                attach_id="none",
+                filename="x.txt",
+                content=None,
+                file="",
+            )
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            JobAttachment.objects.create(
+                job=self.job,
+                attach_id="both",
+                filename="x.txt",
+                content=b"x",
+                file="x.txt",
+            )
+
+    def test_empty_content_is_distinct_from_null(self):
+        attachment = JobAttachment.objects.create(
+            job=self.job,
+            attach_id="empty",
+            filename="empty.txt",
+            content=b"",
+            file="",
+        )
+
+        attachment.refresh_from_db()
+        self.assertEqual(attachment.content, b"")
+        self.assertIsNotNone(attachment.content)
+
+    def test_attachment_identifier_is_unique_per_job(self):
+        JobAttachment.objects.create(
+            job=self.job,
+            attach_id="same",
+            filename="one.txt",
+            content=b"one",
+            file="",
+        )
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            JobAttachment.objects.create(
+                job=self.job,
+                attach_id="same",
+                filename="two.txt",
+                content=b"two",
+                file="",
+            )
+
+    def test_upload_path_and_string(self):
+        path = attachment_upload_path(
+            JobAttachment(job_id=7, attach_id="a/b", filename="dir/file.txt"),
+            "dir/file.txt",
+        )
+        self.assertEqual(path, "telegram-attachments/7/a_b/file.txt")
+
+        attachment = JobAttachment(job=self.job, attach_id="abc", filename="x")
+        self.assertIn("abc", str(attachment))
+        self.assertIn(str(self.job.pk), str(attachment))
+
+    def test_read_attachment_content_from_database_and_storage(self):
+        database = JobAttachment.objects.create(
+            job=self.job,
+            attach_id="db",
+            filename="db.txt",
+            content=b"database",
+            file="",
+        )
+        self.assertEqual(read_attachment_content(database), b"database")
+
+        storage_attachment = JobAttachment(
+            job=self.job,
+            attach_id="storage",
+            filename="storage.txt",
+            content=None,
+        )
+        storage_attachment.file.save(
+            "storage.txt",
+            ContentFile(b"storage"),
+            save=True,
+        )
+        self.assertEqual(read_attachment_content(storage_attachment), b"storage")
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_reads_existing_database_attachment_after_backend_change(self):
+        attachment = JobAttachment.objects.create(
+            job=self.job,
+            attach_id="db",
+            filename="db.txt",
+            content=b"database",
+            file="",
+        )
+
+        self.assertEqual(read_attachment_content(attachment), b"database")
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="database")
+    def test_reads_existing_storage_attachment_after_backend_change(self):
+        attachment = JobAttachment(
+            job=self.job,
+            attach_id="storage",
+            filename="storage.txt",
+            content=None,
+        )
+        attachment.file.save("storage.txt", ContentFile(b"storage"), save=True)
+
+        self.assertEqual(read_attachment_content(attachment), b"storage")
+
+    def test_read_attachment_content_rejects_missing_fields(self):
+        attachment = JobAttachment(job=self.job, attach_id="missing", filename="x")
+
+        with self.assertRaisesRegex(ValueError, "neither content nor file"):
+            read_attachment_content(attachment)
+
+    def test_get_attachment_backend_defaults_and_rejects_unknown(self):
+        self.assertEqual(get_attachment_backend(), "database")
+        with override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="unknown"):
+            with self.assertRaisesRegex(ValueError, "must be one of"):
+                get_attachment_backend()
+
+
+class AttachmentLifecycleTests(AttachmentTestCase):
+    def test_job_delete_removes_database_attachment(self):
+        attachment = JobAttachment.objects.create(
+            job=self.job,
+            attach_id="db",
+            filename="db.txt",
+            content=b"database",
+            file="",
+        )
+
+        self.job.delete()
+
+        self.assertFalse(JobAttachment.objects.filter(pk=attachment.pk).exists())
+
+    def test_job_delete_removes_storage_file_after_commit(self):
+        attachment = JobAttachment(
+            job=self.job,
+            attach_id="storage",
+            filename="storage.txt",
+            content=None,
+        )
+        attachment.file.save("storage.txt", ContentFile(b"storage"), save=True)
+        name = attachment.file.name
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.job.delete()
+
+        self.assertFalse(get_attachment_storage().exists(name))
+
+    def test_attachment_delete_removes_storage_file_after_commit(self):
+        attachment = JobAttachment(
+            job=self.job,
+            attach_id="storage",
+            filename="storage.txt",
+            content=None,
+        )
+        attachment.file.save("storage.txt", ContentFile(b"storage"), save=True)
+        name = attachment.file.name
+
+        with self.captureOnCommitCallbacks(execute=True):
+            attachment.delete()
+
+        self.assertFalse(get_attachment_storage().exists(name))
+
+    def test_storage_delete_failure_is_logged(self):
+        attachment = JobAttachment(
+            job=self.job,
+            attach_id="storage",
+            filename="storage.txt",
+            content=None,
+        )
+        attachment.file.save("storage.txt", ContentFile(b"storage"), save=True)
+
+        with (
+            patch.object(ConfiguredStorage, "delete", side_effect=RuntimeError("down")),
+            self.assertLogs("django_telegram_q2.telegram.signals", "WARNING") as logs,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            attachment.delete()
+
+        self.assertIn("Failed to delete attachment file", logs.output[0])
+
+    def test_signal_ignores_database_attachment(self):
+        attachment = JobAttachment(job=self.job, attach_id="db", content=b"x", file="")
+        with patch(
+            "django_telegram_q2.telegram.signals.transaction.on_commit"
+        ) as on_commit:
+            attachment_on_delete(JobAttachment, attachment)
+
+        on_commit.assert_not_called()
+
+    def test_signal_ignores_missing_file_name(self):
+        file_obj = MagicMock()
+        file_obj.__bool__ = MagicMock(return_value=True)
+        file_obj.name = None
+        attachment = JobAttachment(job=self.job, attach_id="x")
+        attachment.file = file_obj
+
+        with patch(
+            "django_telegram_q2.telegram.signals.transaction.on_commit"
+        ) as on_commit:
+            attachment_on_delete(JobAttachment, attachment)
+
+        on_commit.assert_not_called()
+
+
+class StorageProxyTests(AttachmentTestCase):
+    def test_delegates_storage_operations(self):
+        storage = get_attachment_storage()
+        name = storage.save("proxy/file.txt", ContentFile(b"hello"))
+
+        self.assertTrue(storage.exists(name))
+        self.assertEqual(storage.open(name).read(), b"hello")
+        self.assertEqual(storage.size(name), 5)
+        self.assertTrue(storage.url(name))
+        self.assertTrue(storage.path(name))
+        self.assertIsInstance(storage.listdir("proxy"), tuple)
+        self.assertIsNotNone(storage.get_accessed_time(name))
+        self.assertIsNotNone(storage.get_created_time(name))
+        self.assertIsNotNone(storage.get_modified_time(name))
+        self.assertTrue(storage.generate_filename("proxy/next.txt"))
+
+        storage.delete(name)
+        self.assertFalse(storage.exists(name))

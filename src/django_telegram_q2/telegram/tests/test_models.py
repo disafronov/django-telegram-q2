@@ -55,7 +55,7 @@ class JobModelTests(TestCase):
                 bot=bot,
                 reply_target="1",
                 raw_input=[],
-                raw_output="done",
+                raw_output=[],
                 processing_finished_at="2024-01-01 00:00:00+00",
             )
 

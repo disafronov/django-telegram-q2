@@ -46,7 +46,7 @@ class SignalOrchestrationTests(TestCase):
         )
         mock_async_task.reset_mock()
 
-        job.raw_output = "some output"
+        job.raw_output = []
         job.processing_started_at = job.created_at
         job.processing_finished_at = job.created_at
         job.save(

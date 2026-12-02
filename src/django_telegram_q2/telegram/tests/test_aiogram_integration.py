@@ -16,9 +16,31 @@ from typing import Any, Iterator
 from unittest.mock import patch
 
 from aiogram.exceptions import TelegramServerError
-from aiogram.types import Update
+from aiogram.methods import (
+    EditMessageReplyMarkup,
+    EditMessageText,
+    SendDocument,
+    SendMediaGroup,
+    SendMessage,
+    SendPhoto,
+    SetMessageReaction,
+)
+from aiogram.types import (
+    BufferedInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaDocument,
+    InputMediaPhoto,
+    LinkPreviewOptions,
+    MessageEntity,
+    ReactionTypeEmoji,
+    ReplyParameters,
+    Update,
+)
+from aiogram.utils.serialization import deserialize_telegram_object
 from django.test import SimpleTestCase, TestCase, override_settings
 
+from .. import outputs
 from ..models import Bot, IntakeBuffer, Job
 from ..sdk import run_bot
 from ..tasks import (
@@ -61,6 +83,38 @@ class RecordedRequest:
         reference = self.field(name)
         key = reference.removeprefix("attach://")
         return self.fields[key]
+
+
+def normalized_request(request: RecordedRequest) -> tuple:
+    """Normalize random attach:// names to uploaded bytes and filenames."""
+    attachments = {
+        name: (value, filename)
+        for name, (value, filename) in request.fields.items()
+        if filename is not None
+    }
+
+    def resolve(value):
+        if isinstance(value, str):
+            if value.startswith("attach://"):
+                data, filename = attachments[value[len("attach://") :]]
+                return ("attach", data, filename)
+            if "attach://" in value:
+                return resolve(json.loads(value))
+            return value
+        if isinstance(value, dict):
+            return {key: resolve(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [resolve(item) for item in value]
+        return value
+
+    return (
+        request.method,
+        {
+            name: resolve(value)
+            for name, (value, filename) in request.fields.items()
+            if filename is None
+        },
+    )
 
 
 class _FakeResponse:
@@ -173,7 +227,15 @@ class FakeTelegramTransport:
             return 200, {"ok": True, "result": self.updates.get(request.token, [])}
         if request.method == "getWebhookInfo":
             return 200, {"ok": True, "result": self.webhook_info}
-        if request.method in {"sendMessage", "sendDocument"}:
+        if request.method == "sendMediaGroup":
+            return 200, {"ok": True, "result": [_MESSAGE_RESULT]}
+        if request.method in {
+            "sendMessage",
+            "sendDocument",
+            "sendPhoto",
+            "editMessageText",
+            "editMessageReplyMarkup",
+        }:
             return 200, {"ok": True, "result": _MESSAGE_RESULT}
         return 200, {"ok": True, "result": True}
 
@@ -208,6 +270,11 @@ def message_payload(
             "text": text,
         },
     }
+
+
+def method_payload(method) -> dict:
+    """Serialize a TelegramMethod for storage in Job.raw_output."""
+    return deserialize_telegram_object(method).data
 
 
 class RunBotIntegrationTests(SimpleTestCase):
@@ -347,7 +414,7 @@ class IngestIntegrationTests(TestCase):
 
 
 class DeliveryIntegrationTests(TestCase):
-    """Verify document and message delivery payloads."""
+    """Verify native method execution, cursor progress, and attachments."""
 
     @classmethod
     def setUpTestData(cls):
@@ -357,46 +424,199 @@ class DeliveryIntegrationTests(TestCase):
             telegram_api_token=_TOKEN,
         )
 
-    def _job(self, **overrides):
+    def _job(self, methods: list | None = None, **overrides) -> Job:
         values = {
             "bot": self.bot,
             "reply_target": "123",
             "reply_to_message_id": 456,
             "raw_input": [],
-            "raw_output": "output",
+            "raw_output": (
+                [method_payload(method) for method in methods]
+                if methods is not None
+                else []
+            ),
             "processing_started_at": self.now,
             "processing_finished_at": self.now,
         }
         values.update(overrides)
         return Job.objects.create(**values)
 
-    def test_sends_document_with_content_and_reply_parameters(self):
+    def test_executes_serialized_methods_in_order(self):
         transport = FakeTelegramTransport()
-        content = "# Heading\n\n**bold** ✅"
-        job = self._job(raw_output=content)
+        first = SendMessage(chat_id="123", text="first ✅")
+        second = SendMessage(chat_id="123", text="second")
+        job = self._job([first, second])
 
         with transport.patch():
-            telegram_deliver()
+            telegram_deliver(job_pk=job.pk)
 
-        self.assertEqual(len(transport.requests), 1)
-        request = transport.requests[0]
-        self.assertEqual(request.method, "sendDocument")
-        self.assertEqual(request.token, _TOKEN)
-        self.assertEqual(request.field("chat_id"), "123")
         self.assertEqual(
-            request.field("caption"), "Response is attached as a text file."
+            [request.method for request in transport.requests],
+            ["sendMessage", "sendMessage"],
         )
-        self.assertEqual(request.field("reply_to_message_id"), "456")
-        self.assertEqual(request.field("allow_sending_without_reply"), "true")
-
-        uploaded, filename = request.upload("document")
-        self.assertEqual(filename, f"response-{job.pk}.md")
-        self.assertEqual(uploaded, content.encode())
+        self.assertEqual(transport.requests[0].field("text"), "first ✅")
+        self.assertEqual(transport.requests[1].field("text"), "second")
+        self.assertTrue(all(session.closed for session in transport.sessions))
 
         job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertIsNone(job.delivery_error)
+
+    def test_resumes_from_saved_cursor(self):
+        transport = FakeTelegramTransport()
+        first = SendMessage(chat_id="123", text="first")
+        second = SendMessage(chat_id="123", text="second")
+        job = self._job([first, second], delivery_cursor=1)
+
+        with transport.patch():
+            telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(transport.requests[0].field("text"), "second")
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+
+    def test_empty_method_list_finishes_without_request(self):
+        transport = FakeTelegramTransport()
+        job = self._job([])
+
+        with transport.patch():
+            telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(transport.requests, [])
+        self.assertEqual(transport.sessions, [])
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 0)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    def test_failure_keeps_cursor_and_records_delivery_error(self):
+        transport = FakeTelegramTransport()
+        first = SendMessage(chat_id="123", text="first")
+        second = SendMessage(chat_id="123", text="second")
+        job = self._job([first, second])
+        transport.fail("sendMessage", 500, "api down")
+
+        with transport.patch():
+            with self.assertRaisesRegex(TelegramServerError, "api down"):
+                telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 0)
+        self.assertIn("api down", job.delivery_error)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    def test_buffered_attachment_is_restored_and_uploaded(self):
+        transport = FakeTelegramTransport()
+        content = b"attachment bytes \xf0\x9f\x93\x8e"
+        method = SendDocument(
+            chat_id="123",
+            document=BufferedInputFile(content, filename="report.txt"),
+            caption="Report ✅",
+        )
+        job = self._job()
+        outputs.store_result(job, [method])
+
+        with transport.patch():
+            telegram_deliver(job_pk=job.pk)
+
+        request = transport.requests[0]
+        self.assertEqual(request.method, "sendDocument")
+        uploaded, filename = request.upload("document")
+        self.assertEqual(uploaded, content)
+        self.assertEqual(filename, "report.txt")
+        self.assertEqual(request.field("caption"), "Report ✅")
+
+    def test_restore_error_is_recorded_without_request(self):
+        transport = FakeTelegramTransport()
+        job = self._job(raw_output=[{"method": "unknownMethod"}])
+
+        with transport.patch():
+            with self.assertRaisesRegex(ValueError, "Unknown aiogram method"):
+                telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(transport.requests, [])
+        job.refresh_from_db()
+        self.assertIn("Unknown aiogram method", job.delivery_error)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    def test_restored_method_requests_are_equivalent(self):
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Open", callback_data="open")]]
+        )
+        methods = [
+            SendMessage(
+                chat_id="123",
+                text="Hello ✅",
+                parse_mode="HTML",
+                entities=[MessageEntity(type="bold", offset=0, length=5)],
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                reply_parameters=ReplyParameters(message_id=9),
+                reply_markup=keyboard,
+            ),
+            SendDocument(
+                chat_id="123",
+                document=BufferedInputFile(b"document", filename="doc.txt"),
+                thumbnail=BufferedInputFile(b"thumb", filename="thumb.jpg"),
+                caption="Document ✅",
+                reply_parameters=ReplyParameters(message_id=9),
+            ),
+            SendPhoto(
+                chat_id="123",
+                photo=BufferedInputFile(b"photo", filename="photo.jpg"),
+                caption="Photo ✅",
+            ),
+            EditMessageText(
+                chat_id="123",
+                message_id=9,
+                text="Edited ✅",
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            ),
+            EditMessageReplyMarkup(
+                chat_id="123",
+                message_id=9,
+                reply_markup=keyboard,
+            ),
+            SendMediaGroup(
+                chat_id="123",
+                media=[
+                    InputMediaDocument(
+                        media=BufferedInputFile(b"media-document", filename="a.txt"),
+                        caption="A",
+                    ),
+                    InputMediaPhoto(
+                        media=BufferedInputFile(b"media-photo", filename="b.jpg"),
+                        caption="B",
+                    ),
+                ],
+            ),
+            SetMessageReaction(
+                chat_id="123",
+                message_id=9,
+                reaction=[ReactionTypeEmoji(emoji="🤔")],
+            ),
+        ]
+        job = self._job()
+        outputs.store_result(job, methods)
+        restored = outputs.restore_methods(job)
+
+        self.assertEqual(len(restored), len(methods))
+        for original, restored_method in zip(methods, restored, strict=True):
+            original_request = self._capture_request(original)
+            restored_request = self._capture_request(restored_method)
+            self.assertEqual(
+                normalized_request(original_request),
+                normalized_request(restored_request),
+            )
+
+    def _capture_request(self, method):
+        transport = FakeTelegramTransport()
+        with transport.patch():
+            run_bot(_TOKEN, lambda bot: bot(method))
+        self.assertEqual(len(transport.requests), 1)
         self.assertTrue(transport.sessions[0].closed)
+        return transport.requests[0]
 
     def test_sends_processing_error_as_message(self):
         transport = FakeTelegramTransport()
@@ -406,7 +626,7 @@ class DeliveryIntegrationTests(TestCase):
         )
 
         with transport.patch():
-            telegram_deliver()
+            telegram_deliver(job_pk=job.pk)
 
         request = transport.requests[0]
         self.assertEqual(request.method, "sendMessage")
@@ -422,14 +642,15 @@ class DeliveryIntegrationTests(TestCase):
 
     def test_records_sdk_error_and_closes_session(self):
         transport = FakeTelegramTransport()
-        transport.fail("sendDocument", 500, "api down")
-        job = self._job()
+        transport.fail("sendMessage", 500, "api down")
+        job = self._job([SendMessage(chat_id="123", text="output")])
 
         with transport.patch():
             with self.assertRaisesRegex(TelegramServerError, "api down"):
-                telegram_deliver()
+                telegram_deliver(job_pk=job.pk)
 
         job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 0)
         self.assertIn("api down", job.delivery_error)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertTrue(transport.sessions[0].closed)

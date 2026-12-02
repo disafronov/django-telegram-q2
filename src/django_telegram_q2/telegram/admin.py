@@ -3,6 +3,7 @@ from typing import Any
 
 from django.conf import settings
 from django.contrib import admin, messages
+from django.db import transaction
 from django.db.models import QuerySet
 from django.http import HttpRequest
 from django.utils import timezone
@@ -11,7 +12,7 @@ from django.utils.translation import ngettext
 from django_q.tasks import async_task
 
 from ..common.admin import CHANGES_FIELDSET, AdminModelForm
-from .models import Bot, Job
+from .models import Bot, Job, JobAttachment
 
 JOB_PREVIEW_LENGTH = 80
 
@@ -109,6 +110,7 @@ class JobAdmin(admin.ModelAdmin):
         "bot",
         "reply_target",
         "reply_to_message_id",
+        "delivery_cursor",
         "raw_input_preview",
         "raw_output_preview",
         "processing_error_preview",
@@ -152,6 +154,7 @@ class JobAdmin(admin.ModelAdmin):
                     "processing_finished_at",
                     "delivery_started_at",
                     "delivery_finished_at",
+                    "delivery_cursor",
                 ),
             },
         ),
@@ -170,6 +173,7 @@ class JobAdmin(admin.ModelAdmin):
         "processing_finished_at",
         "delivery_started_at",
         "delivery_finished_at",
+        "delivery_cursor",
         "updated_at",
         "created_at",
     )
@@ -182,7 +186,9 @@ class JobAdmin(admin.ModelAdmin):
 
     @admin.display(ordering="raw_output")
     def raw_output_preview(self, obj: Job) -> str:
-        return preview_text(obj.raw_output)
+        if not obj.raw_output:
+            return ""
+        return preview_text(json.dumps(obj.raw_output, ensure_ascii=False))
 
     @admin.display(ordering="processing_error")
     def processing_error_preview(self, obj: Job) -> str:
@@ -199,16 +205,19 @@ class JobAdmin(admin.ModelAdmin):
         queryset: QuerySet[Job],
     ) -> None:
         pks = list(queryset.values_list("pk", flat=True))
-        count = Job.objects.filter(pk__in=pks).update(
-            processing_started_at=None,
-            processing_finished_at=None,
-            raw_output=None,
-            processing_error=None,
-            delivery_error=None,
-            delivery_started_at=None,
-            delivery_finished_at=None,
-            updated_at=timezone.now(),
-        )
+        with transaction.atomic():
+            JobAttachment.objects.filter(job_id__in=pks).delete()
+            count = Job.objects.filter(pk__in=pks).update(
+                processing_started_at=None,
+                processing_finished_at=None,
+                raw_output=None,
+                delivery_cursor=0,
+                processing_error=None,
+                delivery_error=None,
+                delivery_started_at=None,
+                delivery_finished_at=None,
+                updated_at=timezone.now(),
+            )
         for pk in pks:
             async_task(settings.Q2_PROCESSING_FUNC, pk)
         self.message_user(

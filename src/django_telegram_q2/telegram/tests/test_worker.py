@@ -1,7 +1,13 @@
 """Tests for the abstract Worker base class."""
 
-from aiogram.types import Update
-from aiogram.utils.serialization import deserialize_telegram_object_to_python
+from unittest.mock import patch
+
+from aiogram.methods import SendDocument, SendMessage
+from aiogram.types import FSInputFile, Update
+from aiogram.utils.serialization import (
+    deserialize_telegram_object,
+    deserialize_telegram_object_to_python,
+)
 from django.test import SimpleTestCase, TestCase
 from pydantic import ValidationError
 
@@ -39,6 +45,11 @@ def update_payload(update: Update) -> dict:
     )
 
 
+def method_payload(method) -> dict:
+    """Serialize a TelegramMethod the same way the worker stores it."""
+    return deserialize_telegram_object(method).data
+
+
 class WorkerPollSelectRelatedTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -57,8 +68,8 @@ class WorkerPollSelectRelatedTests(TestCase):
 
             def process(
                 self, *, bot_id: int, updates: list[Update]
-            ) -> tuple[str | None, str | None]:
-                return "ok", None
+            ) -> tuple[list | None, str | None]:
+                return [], None
 
         Sub().run()
 
@@ -78,8 +89,8 @@ class WorkerPollSelectRelatedTests(TestCase):
 
             def process(
                 self, *, bot_id: int, updates: list[Update]
-            ) -> tuple[str | None, str | None]:
-                return "ok", None
+            ) -> tuple[list | None, str | None]:
+                return [], None
 
         Sub().run()
 
@@ -93,17 +104,17 @@ class WorkerInitSubclassTests(SimpleTestCase):
         class _First(Worker):
             def process(
                 self, *, bot_id: int, updates: list[Update]
-            ) -> tuple[str | None, str | None]:
-                return "first", None
+            ) -> tuple[list | None, str | None]:
+                return [], None
 
         class _Second(Worker):
             def process(
                 self, *, bot_id: int, updates: list[Update]
-            ) -> tuple[str | None, str | None]:
-                return "second", None
+            ) -> tuple[list | None, str | None]:
+                return [], None
 
-        self.assertEqual(_First().process(bot_id=1, updates=[]), ("first", None))
-        self.assertEqual(_Second().process(bot_id=1, updates=[]), ("second", None))
+        self.assertEqual(_First().process(bot_id=1, updates=[]), ([], None))
+        self.assertEqual(_Second().process(bot_id=1, updates=[]), ([], None))
 
 
 class WorkerExtendedTests(TestCase):
@@ -125,24 +136,25 @@ class WorkerExtendedTests(TestCase):
     def test_run_returns_when_no_job_exists(self):
         class _Sub(Worker):
             def process(self, *, bot_id, updates):
-                return "ok", None
+                return [], None
 
         _Sub().run()
 
     def test_run_by_pk_processes_job(self):
         class _Sub(Worker):
             def process(self, *, bot_id, updates):
-                return "result", None
+                return [SendMessage(chat_id=1, text="result")], None
 
         job = self._job()
         _Sub().run(job_pk=job.pk)
         job.refresh_from_db()
-        self.assertEqual(job.raw_output, "result")
+        self.assertEqual(job.raw_output[0]["method"], "sendMessage")
+        self.assertEqual(job.raw_output[0]["text"], "result")
 
     def test_run_by_pk_missing_job_returns(self):
         class _Sub(Worker):
             def process(self, *, bot_id, updates):
-                return "ok", None
+                return [], None
 
         _Sub().run(job_pk=99999)
         self.assertFalse(Job.objects.exists())
@@ -150,17 +162,18 @@ class WorkerExtendedTests(TestCase):
     def test_run_by_pk_skips_already_processed_job(self):
         class _Sub(Worker):
             def process(self, *, bot_id, updates):
-                return "overwritten", None
+                return [SendMessage(chat_id=1, text="overwritten")], None
 
         job = self._job()
+        existing = [method_payload(SendMessage(chat_id=1, text="existing"))]
         Job.objects.filter(pk=job.pk).update(
-            raw_output="existing",
+            raw_output=existing,
             processing_started_at="2024-01-01 00:00:00+00",
             processing_finished_at="2024-01-01 00:00:00+00",
         )
         _Sub().run(job_pk=job.pk)
         job.refresh_from_db()
-        self.assertEqual(job.raw_output, "existing")
+        self.assertEqual(job.raw_output, existing)
 
     def test_run_by_pk_skips_job_already_claimed_for_processing(self):
         processed = False
@@ -169,7 +182,7 @@ class WorkerExtendedTests(TestCase):
             def process(self, *, bot_id, updates):
                 nonlocal processed
                 processed = True
-                return "overwritten", None
+                return [SendMessage(chat_id=1, text="overwritten")], None
 
         job = self._job()
         Job.objects.filter(pk=job.pk).update(
@@ -211,7 +224,7 @@ class WorkerExtendedTests(TestCase):
             poll_filters = {"bot__name": self.bot.name}
 
             def process(self, *, bot_id, updates):
-                return "ok", None
+                return [], None
 
         self._job()
         _Sub().run()
@@ -248,7 +261,7 @@ class WorkerInputContractTests(TestCase):
                         [update.message.text for update in updates],
                     )
                 )
-                return "ok", None
+                return [], None
 
         _Sub().run(job_pk=job.pk)
 
@@ -266,7 +279,7 @@ class WorkerInputContractTests(TestCase):
             def process(self, *, bot_id, updates):
                 nonlocal called
                 called = True
-                return "ok", None
+                return [], None
 
         with self.assertRaises(ValidationError) as raised:
             _Sub().run(job_pk=job.pk)
@@ -278,3 +291,107 @@ class WorkerInputContractTests(TestCase):
         self.assertIsNotNone(job.processing_finished_at)
         self.assertIsNotNone(job.processing_error)
         self.assertIn(str(raised.exception), job.processing_error)
+
+
+class WorkerResultPersistenceTests(TestCase):
+    """Verify result serialization and failure handling in the worker."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(name="persist-bot", telegram_api_token="tok")
+
+    def _job(self) -> Job:
+        return Job.objects.create(
+            bot=self.bot,
+            reply_target="1",
+            raw_input=[update_payload(make_update(1))],
+        )
+
+    def test_none_without_error_is_recorded_as_failure(self):
+        class _Sub(Worker):
+            def process(self, *, bot_id, updates):
+                return None, None
+
+        job = self._job()
+        with self.assertRaisesRegex(ValueError, "without an error"):
+            _Sub().run(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNone(job.raw_output)
+        self.assertIn("without an error", job.processing_error)
+
+    @patch(
+        "django_telegram_q2.telegram.outputs.store_result",
+        side_effect=RuntimeError("store failed"),
+    )
+    def test_store_failure_is_recorded_and_reraised(self, store_result):
+        class _Sub(Worker):
+            def process(self, *, bot_id, updates):
+                return [SendMessage(chat_id=1, text="x")], None
+
+        job = self._job()
+        with self.assertRaisesRegex(RuntimeError, "store failed"):
+            _Sub().run(job_pk=job.pk)
+
+        store_result.assert_called_once()
+        job.refresh_from_db()
+        self.assertIsNone(job.raw_output)
+        self.assertIn("store failed", job.processing_error)
+        self.assertIsNotNone(job.processing_finished_at)
+
+    def test_unsupported_input_file_is_recorded_as_processing_error(self):
+        import os
+        import tempfile
+
+        descriptor, path = tempfile.mkstemp()
+        os.close(descriptor)
+        self.addCleanup(os.unlink, path)
+
+        class _Sub(Worker):
+            def process(self, *, bot_id, updates):
+                return [SendDocument(chat_id=1, document=FSInputFile(path))], None
+
+        job = self._job()
+        with self.assertRaisesRegex(TypeError, "BufferedInputFile"):
+            _Sub().run(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertIn("BufferedInputFile", job.processing_error)
+
+    def test_handled_error_clears_previous_result_and_attachments(self):
+        from django.utils import timezone
+
+        from ..models import JobAttachment
+
+        job = self._job()
+        job.raw_output = [method_payload(SendMessage(chat_id=1, text="old"))]
+        job.processing_started_at = timezone.now()
+        job.processing_finished_at = timezone.now()
+        job.delivery_cursor = 1
+        job.save(
+            update_fields=[
+                "raw_output",
+                "processing_started_at",
+                "processing_finished_at",
+                "delivery_cursor",
+            ]
+        )
+        JobAttachment.objects.create(
+            job=job,
+            attach_id="old",
+            filename="old.txt",
+            content=b"old",
+            file="",
+        )
+
+        class _Sub(Worker):
+            def process(self, *, bot_id, updates):
+                return None, "handled error"
+
+        _Sub()._save_result(job, None, "handled error")
+
+        job.refresh_from_db()
+        self.assertIsNone(job.raw_output)
+        self.assertEqual(job.delivery_cursor, 0)
+        self.assertEqual(job.processing_error, "handled error")
+        self.assertFalse(JobAttachment.objects.filter(job=job).exists())
