@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, Mock, patch
 from django import forms
 from django.conf import settings
 from django.contrib.admin.sites import AdminSite
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from ..admin import (
     JOB_PREVIEW_LENGTH,
@@ -12,7 +12,8 @@ from ..admin import (
     JobAdmin,
     preview_text,
 )
-from ..models import Bot, Job
+from ..models import Bot, Job, JobAttachment
+from ..storage import get_attachment_storage
 
 
 class BotAdminTests(SimpleTestCase):
@@ -269,6 +270,7 @@ class JobAdminTests(TestCase):
                 "bot",
                 "reply_target",
                 "reply_to_message_id",
+                "delivery_cursor",
                 "raw_input_preview",
                 "raw_output_preview",
                 "processing_error_preview",
@@ -306,6 +308,7 @@ class JobAdminTests(TestCase):
                             "processing_finished_at",
                             "delivery_started_at",
                             "delivery_finished_at",
+                            "delivery_cursor",
                         )
                     },
                 ),
@@ -327,6 +330,7 @@ class JobAdminTests(TestCase):
                 "processing_finished_at",
                 "delivery_started_at",
                 "delivery_finished_at",
+                "delivery_cursor",
                 "updated_at",
                 "created_at",
             ),
@@ -357,6 +361,15 @@ class JobAdminTests(TestCase):
         expected = preview_text(json.dumps(self.job.raw_input, ensure_ascii=False))
         self.assertEqual(admin.raw_input_preview(self.job), expected)
 
+    def test_job_admin_raw_output_preview_uses_json(self):
+        admin = JobAdmin(Job, AdminSite())
+        self.job.raw_output = [{"method": "sendMessage", "text": "hello"}]
+
+        self.assertEqual(
+            admin.raw_output_preview(self.job),
+            preview_text(json.dumps(self.job.raw_output, ensure_ascii=False)),
+        )
+
     @patch("django_telegram_q2.telegram.admin.async_task")
     def test_retry_jobs_resets_and_requeues(self, mock_async):
         admin = JobAdmin(Job, AdminSite())
@@ -384,6 +397,101 @@ class JobAdminTests(TestCase):
         mock_async.assert_called_once_with(settings.Q2_PROCESSING_FUNC, job.pk)
 
     @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_jobs_clears_attachments_and_cursor(self, mock_async):
+        admin = JobAdmin(Job, AdminSite())
+        request = MagicMock()
+        admin.message_user = MagicMock()
+        job = Job.objects.create(
+            bot=self.job.bot,
+            reply_target="retry-attachments",
+            raw_input=[],
+            raw_output=[],
+            delivery_cursor=2,
+            processing_started_at=self.job.created_at,
+            processing_finished_at=self.job.created_at,
+            delivery_error="delivery down",
+        )
+        JobAttachment.objects.create(
+            job=job,
+            attach_id="old",
+            filename="old.txt",
+            content=b"old",
+            file="",
+        )
+
+        admin.retry_jobs(request, Job.objects.filter(pk=job.pk))
+
+        job.refresh_from_db()
+        self.assertIsNone(job.raw_output)
+        self.assertEqual(job.delivery_cursor, 0)
+        self.assertFalse(JobAttachment.objects.filter(job=job).exists())
+        mock_async.assert_called_once_with(settings.Q2_PROCESSING_FUNC, job.pk)
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_jobs_deletes_storage_file_after_commit(self, mock_async):
+        from django.core.files.base import ContentFile
+
+        admin = JobAdmin(Job, AdminSite())
+        request = MagicMock()
+        admin.message_user = MagicMock()
+        job = Job.objects.create(
+            bot=self.job.bot,
+            reply_target="retry-storage",
+            raw_input=[],
+            raw_output=[],
+            processing_started_at=self.job.created_at,
+            processing_finished_at=self.job.created_at,
+        )
+        attachment = JobAttachment(
+            job=job,
+            attach_id="old",
+            filename="old.txt",
+            content=None,
+        )
+        attachment.file.save("old.txt", ContentFile(b"old"), save=True)
+        name = attachment.file.name
+
+        with self.captureOnCommitCallbacks(execute=True):
+            admin.retry_jobs(request, Job.objects.filter(pk=job.pk))
+
+        self.assertFalse(get_attachment_storage().exists(name))
+        self.assertFalse(JobAttachment.objects.filter(pk=attachment.pk).exists())
+
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_delivery_jobs_preserves_cursor_and_attachments(self, mock_async):
+        admin = JobAdmin(Job, AdminSite())
+        request = MagicMock()
+        admin.message_user = MagicMock()
+        job = Job.objects.create(
+            bot=self.job.bot,
+            reply_target="retry-delivery-attachments",
+            raw_input=[],
+            raw_output=[],
+            delivery_cursor=2,
+            processing_started_at=self.job.created_at,
+            processing_finished_at=self.job.created_at,
+            delivery_started_at=self.job.created_at,
+            delivery_error="delivery down",
+        )
+        attachment = JobAttachment.objects.create(
+            job=job,
+            attach_id="keep",
+            filename="keep.txt",
+            content=b"keep",
+            file="",
+        )
+
+        admin.retry_delivery_jobs(request, Job.objects.filter(pk=job.pk))
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertTrue(JobAttachment.objects.filter(pk=attachment.pk).exists())
+        mock_async.assert_called_once_with(
+            "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
+        )
+
+    @patch("django_telegram_q2.telegram.admin.async_task")
     def test_retry_delivery_jobs_resets_and_requeues(self, mock_async):
         admin = JobAdmin(Job, AdminSite())
         request = MagicMock()
@@ -392,7 +500,7 @@ class JobAdminTests(TestCase):
             bot=self.job.bot,
             reply_target="retry-delivery",
             raw_input=[],
-            raw_output="some result",
+            raw_output=[],
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             delivery_started_at=self.job.created_at,

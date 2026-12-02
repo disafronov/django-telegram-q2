@@ -1,22 +1,49 @@
+import asyncio
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 from unittest.mock import patch
 
 from aiogram.exceptions import TelegramServerError
-from aiogram.methods import SendDocument
-from aiogram.types import BufferedInputFile, Update
+from aiogram.methods import SendMessage
+from aiogram.types import Update
+from aiogram.utils.serialization import deserialize_telegram_object
 from django.test import TestCase
 from django.test.utils import override_settings
 
-from ..models import Bot, Job
+from ..models import Bot, Job, JobAttachment
 from ..tasks import telegram_deliver
 
 _TOKEN = "123456:ABC-DEF1234abcdef"
 
 
-class TelegramDeliveryTests(TestCase):
-    """Test Telegram delivery method selection."""
+def method_payload(method) -> dict:
+    """Serialize a TelegramMethod for storage in Job.raw_output."""
+    return deserialize_telegram_object(method).data
 
+
+class FakeBot:
+    """Minimal Bot replacement that records methods and can fail."""
+
+    def __init__(self, fail_on: int | None = None) -> None:
+        self.methods = []
+        self.fail_on = fail_on
+
+    async def __call__(self, method):
+        self.methods.append(method)
+        if self.fail_on is not None and len(self.methods) == self.fail_on:
+            raise TelegramServerError(method, "api down")
+
+
+def fake_run_bot(bot: FakeBot):
+    """Return a run_bot replacement that executes the action with *bot*."""
+
+    def _run(_token, action):
+        return asyncio.run(action(bot))
+
+    return _run
+
+
+class TelegramDeliveryTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         cls.now = datetime.now(dt_timezone.utc)
@@ -25,88 +52,267 @@ class TelegramDeliveryTests(TestCase):
             telegram_api_token=_TOKEN,
         )
 
-    def assert_document_call(
-        self,
-        mock_send_document,
-        job: Job,
-        content: str,
-        filename: str,
-    ) -> None:
-        mock_send_document.assert_awaited_once()
-        kwargs = mock_send_document.await_args.kwargs
-        document = kwargs["document"]
-        self.assertIsInstance(document, BufferedInputFile)
-        self.assertEqual(document.filename, filename)
-        self.assertEqual(document.data, content.encode("utf-8"))
-        self.assertEqual(kwargs["chat_id"], "123")
-        self.assertEqual(kwargs["caption"], "Response is attached as a text file.")
-        self.assertEqual(kwargs["reply_to_message_id"], 456)
-        self.assertTrue(kwargs["allow_sending_without_reply"])
+    def _job(self, methods: list | None = None, **overrides) -> Job:
+        values = {
+            "bot": self.bot,
+            "reply_target": "123",
+            "reply_to_message_id": 456,
+            "raw_input": [],
+            "raw_output": (
+                [method_payload(method) for method in methods]
+                if methods is not None
+                else []
+            ),
+            "processing_started_at": self.now,
+            "processing_finished_at": self.now,
+        }
+        values.update(overrides)
+        return Job.objects.create(**values)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_delivers_methods_sequentially(self, run_bot):
+        first = SendMessage(chat_id=123, text="first")
+        second = SendMessage(chat_id=123, text="second")
+        job = self._job([first, second])
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(fake_bot.methods, [first, second])
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertIsNotNone(job.delivery_finished_at)
+        self.assertIsNone(job.delivery_error)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_empty_method_list_finishes_without_api_call(self, run_bot):
+        job = self._job([])
+
+        telegram_deliver(job_pk=job.pk)
+
+        run_bot.assert_not_called()
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 0)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_resumes_from_saved_cursor(self, run_bot):
+        first = SendMessage(chat_id=123, text="first")
+        second = SendMessage(chat_id=123, text="second")
+        job = self._job([first, second], delivery_cursor=1)
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(fake_bot.methods, [second])
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_failure_keeps_cursor_at_last_success(self, run_bot):
+        first = SendMessage(chat_id=123, text="first")
+        second = SendMessage(chat_id=123, text="second")
+        job = self._job([first, second])
+        fake_bot = FakeBot(fail_on=2)
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        with self.assertRaisesRegex(TelegramServerError, "api down"):
+            telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 1)
+        self.assertIn("api down", job.delivery_error)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_retry_after_failure_does_not_repeat_confirmed_operations(self, run_bot):
+        first = SendMessage(chat_id=123, text="first")
+        second = SendMessage(chat_id=123, text="second")
+        job = self._job([first, second], delivery_cursor=1)
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(fake_bot.methods, [second])
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_restore_error_is_recorded_as_delivery_error(self, run_bot):
+        job = self._job(raw_output=[{"method": "unknownMethod"}])
+
+        with self.assertRaisesRegex(ValueError, "Unknown aiogram method"):
+            telegram_deliver(job_pk=job.pk)
+
+        run_bot.assert_not_called()
+        job.refresh_from_db()
+        self.assertIn("Unknown aiogram method", job.delivery_error)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_attachments_survive_delivery_retry(self, run_bot):
+        job = self._job([SendMessage(chat_id=123, text="hello")])
+        attachment = JobAttachment.objects.create(
+            job=job,
+            attach_id="keep-me",
+            filename="keep.txt",
+            content=b"keep",
+            file="",
+        )
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver(job_pk=job.pk)
+
+        self.assertTrue(JobAttachment.objects.filter(pk=attachment.pk).exists())
+
+    def test_deliver_by_pk_skips_already_delivered_job(self):
+        job = self._job([SendMessage(chat_id=123, text="done")])
+        Job.objects.filter(pk=job.pk).update(
+            delivery_started_at=self.now,
+            delivery_finished_at=self.now,
+        )
+
+        with patch("django_telegram_q2.telegram.tasks.run_bot") as run_bot:
+            telegram_deliver(job_pk=job.pk)
+
+        run_bot.assert_not_called()
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_finished_at, self.now)
+
+    def test_deliver_by_pk_returns_when_job_not_found(self):
+        with patch("django_telegram_q2.telegram.tasks.run_bot") as run_bot:
+            telegram_deliver(job_pk=9999)
+
+        run_bot.assert_not_called()
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_deliver_by_pk_skips_job_not_ready_for_delivery(self, run_bot):
+        job = Job.objects.create(
+            bot=self.bot,
+            reply_target="123",
+            raw_input=[],
+            processing_started_at=self.now,
+        )
+
+        telegram_deliver(job_pk=job.pk)
+
+        run_bot.assert_not_called()
+        job.refresh_from_db()
+        self.assertIsNone(job.delivery_started_at)
+        self.assertIsNone(job.delivery_finished_at)
+        self.assertIsNone(job.delivery_error)
+
+    def test_deliver_poll_returns_when_no_jobs(self):
+        with patch("django_telegram_q2.telegram.tasks.run_bot") as run_bot:
+            telegram_deliver()
+
+        run_bot.assert_not_called()
+
+    @override_settings(Q2_DELIVERY_STALE_JOB_SECONDS=60)
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_deliver_poll_retries_stale_delivery(self, run_bot):
+        stale_started_at = self.now - timedelta(seconds=61)
+        job = self._job(
+            [SendMessage(chat_id=123, text="output")],
+            delivery_started_at=stale_started_at,
+        )
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver()
+
+        self.assertEqual(len(fake_bot.methods), 1)
+        job.refresh_from_db()
+        self.assertGreater(job.delivery_started_at, stale_started_at)
+        self.assertEqual(job.delivery_cursor, 1)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    @override_settings(Q2_DELIVERY_STALE_JOB_SECONDS=60)
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_deliver_poll_keeps_fresh_delivery_claimed(self, run_bot):
+        job = self._job(
+            [SendMessage(chat_id=123, text="output")],
+            delivery_started_at=self.now,
+        )
+
+        telegram_deliver()
+
+        run_bot.assert_not_called()
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_started_at, self.now)
+        self.assertIsNone(job.delivery_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_cursor_beyond_operation_list_finishes(self, run_bot):
+        job = self._job([], delivery_cursor=5)
+
+        telegram_deliver(job_pk=job.pk)
+
+        run_bot.assert_not_called()
         job.refresh_from_db()
         self.assertIsNotNone(job.delivery_finished_at)
-        self.assertIsNone(job.processing_error)
 
-    @patch("aiogram.Bot.send_document", autospec=True)
-    @patch("aiogram.Bot.send_message", autospec=True)
-    def test_short_response_sent_as_text_document(self, send_message, send_document):
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            reply_to_message_id=456,
-            raw_input=[],
-            raw_output="short response",
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
+    @patch("django_telegram_q2.telegram.worker.Worker.process")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_delivery_does_not_run_application_worker(self, run_bot, process):
+        job = self._job([SendMessage(chat_id=123, text="hello")])
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver(job_pk=job.pk)
+
+        process.assert_not_called()
+        self.assertEqual(len(fake_bot.methods), 1)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_deliver_sends_processing_error_as_message(self, run_bot):
+        class ErrorBot:
+            def __init__(self):
+                self.kwargs = None
+
+            async def send_message(self, **kwargs):
+                self.kwargs = kwargs
+
+        job = self._job(
+            processing_error="Something went wrong",
+            raw_output=None,
+            reply_to_message_id=None,
         )
+        error_bot = ErrorBot()
+        run_bot.side_effect = fake_run_bot(error_bot)
 
-        telegram_deliver()
+        telegram_deliver(job_pk=job.pk)
 
-        send_message.assert_not_awaited()
-        self.assert_document_call(
-            send_document, job, "short response", f"response-{job.pk}.txt"
+        self.assertEqual(error_bot.kwargs["chat_id"], "123")
+        self.assertEqual(error_bot.kwargs["text"], "Something went wrong")
+        self.assertIsNone(error_bot.kwargs["reply_to_message_id"])
+        self.assertFalse(error_bot.kwargs["allow_sending_without_reply"])
+        job.refresh_from_db()
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_deliver_raises_when_send_fails(self, run_bot):
+        class ErrorBot:
+            async def send_message(self, **kwargs):
+                raise TelegramServerError(SendMessage(chat_id=1, text="x"), "api down")
+
+        job = self._job(
+            processing_error="Something went wrong",
+            raw_output=None,
         )
+        run_bot.side_effect = fake_run_bot(ErrorBot())
 
-    @patch("aiogram.Bot.send_document", autospec=True)
-    @patch("aiogram.Bot.send_message", autospec=True)
-    def test_markdown_response_sent_as_markdown_document(
-        self,
-        send_message,
-        send_document,
-    ):
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            reply_to_message_id=456,
-            raw_input=[],
-            raw_output="*bold*",
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
-        )
+        with self.assertRaisesRegex(TelegramServerError, "api down"):
+            telegram_deliver(job_pk=job.pk)
 
-        telegram_deliver()
-
-        send_message.assert_not_awaited()
-        self.assert_document_call(send_document, job, "*bold*", f"response-{job.pk}.md")
-
-    @patch("aiogram.Bot.send_document", autospec=True)
-    @patch("aiogram.Bot.send_message", autospec=True)
-    def test_html_response_sent_as_html_document(self, send_message, send_document):
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            reply_to_message_id=456,
-            raw_input=[],
-            raw_output="<b>bold</b>",
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
-        )
-
-        telegram_deliver()
-
-        send_message.assert_not_awaited()
-        self.assert_document_call(
-            send_document, job, "<b>bold</b>", f"response-{job.pk}.html"
-        )
+        job.refresh_from_db()
+        self.assertIn("api down", job.delivery_error)
+        self.assertIsNotNone(job.delivery_finished_at)
 
     def test_accept_message_stores_native_update(self):
         from ..intake import accept_telegram_message
@@ -130,196 +336,3 @@ class TelegramDeliveryTests(TestCase):
             [Update.model_validate(item) for item in buffer.updates],
             [update],
         )
-
-    @patch("aiogram.Bot.send_document", autospec=True)
-    @patch("aiogram.Bot.send_message", autospec=True)
-    def test_large_response_is_sent_without_truncation(
-        self, send_message, send_document
-    ):
-        output = "x" * 10000
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            reply_to_message_id=456,
-            raw_input=[],
-            raw_output=output,
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
-        )
-
-        telegram_deliver()
-
-        send_message.assert_not_awaited()
-        self.assert_document_call(send_document, job, output, f"response-{job.pk}.txt")
-
-    @patch("aiogram.Bot.send_document", autospec=True)
-    @patch("aiogram.Bot.send_message", autospec=True)
-    def test_deliver_by_pk_sends_normal_response(self, send_message, send_document):
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            raw_input=[],
-            raw_output="output",
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
-        )
-
-        telegram_deliver(job_pk=job.pk)
-
-        send_document.assert_awaited_once()
-        kwargs = send_document.await_args.kwargs
-        self.assertIsNone(kwargs["reply_to_message_id"])
-        self.assertFalse(kwargs["allow_sending_without_reply"])
-        job.refresh_from_db()
-        self.assertIsNotNone(job.delivery_finished_at)
-
-    @patch("django_telegram_q2.telegram.tasks.logger")
-    def test_deliver_by_pk_returns_when_job_not_found(self, logger):
-        telegram_deliver(job_pk=9999)
-
-        logger.warning.assert_called_once()
-
-    @patch("django_telegram_q2.telegram.tasks.logger")
-    @patch("aiogram.Bot.send_message", autospec=True)
-    @patch("aiogram.Bot.send_document", autospec=True)
-    def test_deliver_by_pk_skips_job_not_ready_for_delivery(
-        self,
-        send_document,
-        send_message,
-        logger,
-    ):
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            raw_input=[],
-            processing_started_at=self.now,
-        )
-
-        telegram_deliver(job_pk=job.pk)
-
-        logger.warning.assert_called_once()
-        send_message.assert_not_awaited()
-        send_document.assert_not_awaited()
-        job.refresh_from_db()
-        self.assertIsNone(job.delivery_started_at)
-        self.assertIsNone(job.delivery_finished_at)
-        self.assertIsNone(job.delivery_error)
-
-    @patch("django_telegram_q2.telegram.tasks.logger")
-    def test_deliver_by_pk_skips_already_delivered_job(self, logger):
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            raw_input=[],
-            raw_output="done",
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
-            delivery_started_at=self.now,
-            delivery_finished_at=self.now,
-        )
-
-        telegram_deliver(job_pk=job.pk)
-
-        logger.debug.assert_called_once()
-        job.refresh_from_db()
-        self.assertEqual(job.delivery_finished_at, self.now)
-
-    def test_deliver_poll_returns_when_no_jobs(self):
-        telegram_deliver()
-
-    @override_settings(Q2_DELIVERY_STALE_JOB_SECONDS=60)
-    @patch("aiogram.Bot.send_document", autospec=True)
-    def test_deliver_poll_retries_stale_delivery(self, send_document):
-        stale_started_at = self.now - timedelta(seconds=61)
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            raw_input=[],
-            raw_output="output",
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
-            delivery_started_at=stale_started_at,
-        )
-
-        telegram_deliver()
-
-        send_document.assert_awaited_once()
-        job.refresh_from_db()
-        self.assertGreater(job.delivery_started_at, stale_started_at)
-        self.assertIsNotNone(job.delivery_finished_at)
-
-    @override_settings(Q2_DELIVERY_STALE_JOB_SECONDS=60)
-    @patch("aiogram.Bot.send_document", autospec=True)
-    def test_deliver_poll_keeps_fresh_delivery_claimed(self, send_document):
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            raw_input=[],
-            raw_output="output",
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
-            delivery_started_at=self.now,
-        )
-
-        telegram_deliver()
-
-        send_document.assert_not_awaited()
-        job.refresh_from_db()
-        self.assertEqual(job.delivery_started_at, self.now)
-        self.assertIsNone(job.delivery_finished_at)
-
-    @patch("aiogram.Bot.send_document", autospec=True)
-    @patch("aiogram.Bot.send_message", autospec=True)
-    def test_deliver_sends_error_when_job_has_error(self, send_message, send_document):
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            raw_input=[],
-            raw_output="output",
-            processing_error="Something went wrong",
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
-        )
-
-        telegram_deliver()
-
-        send_document.assert_not_awaited()
-        send_message.assert_awaited_once()
-        kwargs = send_message.await_args.kwargs
-        self.assertEqual(kwargs["chat_id"], "123")
-        self.assertEqual(kwargs["text"], "Something went wrong")
-        self.assertIsNone(kwargs["reply_to_message_id"])
-        self.assertFalse(kwargs["allow_sending_without_reply"])
-        job.refresh_from_db()
-        self.assertIsNotNone(job.delivery_finished_at)
-
-    @patch("aiogram.Bot.send_document", autospec=True)
-    @patch("aiogram.Bot.send_message", autospec=True)
-    def test_deliver_raises_when_send_fails(self, send_message, send_document):
-        job = Job.objects.create(
-            bot=self.bot,
-            reply_target="123",
-            raw_input=[],
-            raw_output="output",
-            processing_started_at=self.now,
-            processing_finished_at=self.now,
-        )
-        send_document.side_effect = TelegramServerError(
-            SendDocument(
-                chat_id="123",
-                document=BufferedInputFile(b"x", filename="x.txt"),
-            ),
-            "api down",
-        )
-
-        with self.assertRaisesRegex(TelegramServerError, "api down"):
-            telegram_deliver()
-
-        job.refresh_from_db()
-        self.assertIsNone(job.processing_error)
-        self.assertIn("api down", job.delivery_error)
-        self.assertIsNotNone(job.delivery_finished_at)
-
-        send_document.reset_mock()
-        telegram_deliver()
-        send_document.assert_not_awaited()
