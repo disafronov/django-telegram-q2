@@ -176,11 +176,17 @@ class Bot(models.Model):
         default=generate_webhook_secret,
     )
 
+    # Native Telegram identifier of the bot this record is bound to, as
+    # reported by ``getMe``. It stays NULL until the first successful identity
+    # fetch: nothing is derived from a token before Telegram confirmed it. Once
+    # set, the record never moves to another Telegram bot; only the token may be
+    # rotated for the same one.
+    telegram_bot_id = models.PositiveBigIntegerField(null=True, blank=True)
     # Telegram usernames of this bot as reported by ``getMe``: the main
     # username followed by the active ones, in the order the SDK returns them.
-    # Empty until the identity was fetched, which blocks event intake: a
-    # command naming a bot cannot be matched without it, and events must not be
-    # accepted under an identity that a token change invalidated.
+    # Empty until the current token was confirmed, which blocks event intake: a
+    # command naming a bot cannot be matched without it, and neither intake nor
+    # Telegram calls may use a token that a change invalidated.
     telegram_usernames = models.JSONField(default=list, blank=True)
 
     enabled = models.BooleanField(default=True)
@@ -224,6 +230,18 @@ class Bot(models.Model):
                 if update_fields is not None:
                     kwargs["update_fields"] = [*update_fields, "telegram_usernames"]
         super().save(*args, **kwargs)
+
+    @property
+    def credentials_confirmed(self) -> bool:
+        """Whether the current token was confirmed for this Telegram entity.
+
+        The usernames are written only by a successful ``getMe`` whose id
+        matches the stored one, and ``save()`` clears them when the token
+        changes. An empty list therefore means the token is not proven to
+        belong to this bot, so it must not be used for intake or Telegram calls
+        of an established identity.
+        """
+        return bool(self.telegram_usernames)
 
     def rotate_webhook_secret(self) -> None:
         """Generate a new webhook_secret and invalidate current webhook registration."""

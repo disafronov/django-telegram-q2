@@ -276,6 +276,31 @@ class TelegramDeliveryTests(TestCase):
         self.assertIsNone(job.delivery_finished_at)
         self.assertIsNone(job.delivery_error)
 
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_poll_skips_jobs_of_an_unconfirmed_bot(self, run_bot):
+        blocked_bot = Bot.objects.create(
+            name="blocked-bot",
+            telegram_api_token=_TOKEN,
+            telegram_bot_id=111,
+            telegram_usernames=[],
+        )
+        blocked = self._job(
+            [SendMessage(chat_id=123, text="blocked")],
+            bot=blocked_bot,
+        )
+        allowed = self._job([SendMessage(chat_id=123, text="allowed")])
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver()
+
+        self.assertEqual(len(fake_bot.methods), 1)
+        allowed.refresh_from_db()
+        self.assertIsNotNone(allowed.delivery_finished_at)
+        blocked.refresh_from_db()
+        self.assertIsNone(blocked.delivery_started_at)
+        self.assertIsNone(blocked.delivery_finished_at)
+
     def test_deliver_poll_returns_when_no_jobs(self):
         with patch("django_telegram_q2.telegram.tasks.run_bot") as run_bot:
             telegram_deliver()

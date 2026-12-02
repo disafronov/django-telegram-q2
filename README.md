@@ -189,7 +189,7 @@ for the package models.
 
 | Model | Purpose |
 | --- | --- |
-| `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, `telegram_usernames` fetched from `getMe`, poll `telegram_update_offset`, webhook state. |
+| `Bot` | One Telegram bot: encrypted `telegram_api_token`, the native `telegram_bot_id` and `telegram_usernames` fetched from `getMe`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
 | `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads; NULL only until processing finishes; for a processing failure it is the optional service reaction removal plus the error message) + `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
 | `JobAttachment` | Durable `BufferedInputFile` content keyed by `attach://` identifier and scoped to its `Job`; stores bytes either in a `BinaryField` or through a `FileField`/Django Storage. |
@@ -261,10 +261,13 @@ delimits the command token, so a username suffix and arguments never have to be
 guessed. The original update is never modified: the username and arguments stay
 in the stored text, and interpreting them is the application's job.
 
-`Bot.telegram_usernames` holds the usernames the bot answers to, as reported by
-the installed aiogram version's `getMe` (`Bot.usernames()`, which returns the
-main username first and then the active usernames). Values are stored in their
-original spelling; only the comparison is case-insensitive. The command rules
+`Bot.telegram_bot_id` holds the native Telegram identifier of the bot the record
+is bound to, and `Bot.telegram_usernames` holds the usernames it answers to, both
+reported by the installed aiogram version's `getMe` (`Bot.me()` for the id,
+`Bot.usernames()` for the main username followed by the active ones). The id is
+NULL until the first successful identity fetch: nothing is derived from a token
+before Telegram confirmed it. Usernames are stored in their original spelling;
+only the comparison is case-insensitive. The command rules
 are:
 
 - `/start` and `/start argument` are commands for the bot that received them;
@@ -280,39 +283,43 @@ whether the bot uses a webhook or polling. `telegram_ingest` additionally
 fetches it when a bot has no identity yet, before it polls. The rules are
 deliberate about failure:
 
-- a successful `getMe` replaces the stored usernames;
-- a temporary `getMe` failure keeps the last known usernames, so an API hiccup
-  never disables an already identified bot;
-- an empty result is stored as an empty list and means the identity is unknown;
-- changing `telegram_api_token` clears `telegram_usernames`, so events are not
-  accepted under an identity that belongs to the previous token; intake resumes
-  only after `getMe` succeeds for the new token.
+- the first successful `getMe` binds the record to that Telegram bot id and
+  stores its usernames;
+- a later `getMe` that reports the same bot id replaces the stored usernames;
+- a temporary `getMe` failure keeps the last confirmed identity, so an API
+  hiccup never disables an identified bot;
+- an empty username list is stored as an empty list and blocks intake, because
+  commands cannot be matched;
+- changing `telegram_api_token` clears `telegram_usernames` but keeps
+  `telegram_bot_id`, so no event is accepted until the new token is confirmed
+  for the same bot.
 
 The identity is read-only in the Django admin. There is no separate periodic
 identity task; the existing `telegram_setup` schedule refreshes it. No Bot row
-lock is held while `getMe` or a webhook API call runs, and neither transport
-locks the shared Bot row to accept events, so subscribers of one bot stay
-independent.
+lock is held while `getMe` or a webhook API call runs.
 
-**Token replacement.** Changing `telegram_api_token` clears
-`telegram_usernames` in `Bot.save()`, so no event is accepted until the new
-identity was fetched. Identity and webhook state are written only while the
-token that produced them is still current: a `getMe` call, a webhook health
-check, or a webhook registration that started before the change never records
-its result as state of the new token. Everything else is kept: the poll
-`telegram_update_offset`, `webhook_secret`, the update receipts, and the
-existing Jobs and intake buffers.
+**Rotating the token vs. changing the bot.** A `Bot` row is one Telegram bot,
+not a set of credentials:
 
-That is the intended behaviour when the token of the *same* Telegram bot is
-rotated: the update queue, the receipts, and the pending Jobs still belong to
-that bot, and the next `telegram_setup` cycle re-registers the webhook with the
-new token. Replacing the token with the token of a *different* bot is not
-distinguished at runtime, because the package stores no Telegram bot id. The
-previous bot's offset and receipts then remain and can delay or suppress events
-of the new bot, so such a replacement should be done as a new `Bot` row, or the
-operator should clear `telegram_update_offset` and the bot's
-`TelegramUpdateReceipt` rows while no pipeline rows are pending. The package
-does not delete them automatically.
+- **Rotating the token of the same bot** is allowed. The confirmation is
+  cleared, the next `getMe` reports the stored `telegram_bot_id`, and the new
+  usernames are stored. The poll offset, `webhook_secret`, webhook timestamps,
+  update receipts, Jobs, and intake buffers are all kept; the next
+  `telegram_setup` cycle re-registers the webhook with the new token.
+- **A token of another Telegram bot is refused.** `getMe` reports a different
+  bot id, the stored `telegram_bot_id` and usernames are not overwritten, the
+  confirmed usernames are cleared, and the mismatch is logged without the token.
+  Intake, polling, webhook registration, ACK, and delivery all stay blocked, so
+  no event and no outgoing operation is performed with the other bot's token.
+  Restoring the correct token confirms the identity again. Use a separate `Bot`
+  row for a different Telegram bot; the package never moves a record between
+  bots and never transfers history between them.
+
+Before the first successful `getMe` the record has no identity yet, so the
+configured token is used as is; it is adopted as the record's identity once
+`getMe` confirms it. For an existing row created before `telegram_bot_id` was
+introduced, the first `telegram_setup` cycle performs that confirmation and
+fills the field.
 
 ### Per-subscriber FIFO sequences
 
@@ -913,11 +920,18 @@ NULL `raw_output` (only possible with an intermediate 2.0 build, because the
 documented 1.x upgrade starts from an empty Job table). It never fabricates or
 deletes rows: archive, delete, or reset those Jobs and rerun migrate.
 `0011_bot_telegram_usernames` adds `Bot.telegram_usernames`, the list of
-usernames reported by `getMe`. Existing bots start with an empty list, which
-means their identity is not known yet: webhook requests for those bots answer
-`503` and polling is skipped until `telegram_setup` fetches the identity. The
-first setup cycle after the upgrade does that automatically; no action is
-required beyond running the schedules.
+usernames reported by `getMe`. `0012_bot_telegram_bot_id` adds
+`Bot.telegram_bot_id`, the native identifier of the Telegram bot the record is
+bound to. Neither migration derives an identity from unverified data: existing
+rows keep `telegram_bot_id` NULL and their current usernames, and the first
+`telegram_setup` cycle after the upgrade calls `getMe` once per enabled bot to
+bind the id and confirm the token. Until that cycle completes, an existing bot
+with confirmed usernames keeps working as before, and a bot without usernames
+answers `503` on the webhook and is skipped by polling. Make sure the tokens in
+the database are the tokens of the bot each row is meant to represent before
+that first confirmation: the first successful `getMe` adopts the bot id, and a
+later token of another Telegram bot is refused and has to be replaced with a
+new `Bot` row instead.
 
 Recommended upgrade order:
 
