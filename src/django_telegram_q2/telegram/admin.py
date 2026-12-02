@@ -8,11 +8,10 @@ from django.http import HttpRequest
 from django.utils import timezone
 from django.utils.text import Truncator
 from django.utils.translation import ngettext
-from django_q.tasks import async_task
 
 from ..common.admin import CHANGES_FIELDSET, AdminModelForm
 from .models import Bot, Job, JobAttachment
-from .tasks import enqueue_ack_chain
+from .tasks import enqueue_ack_chain, enqueue_delivery
 
 JOB_PREVIEW_LENGTH = 80
 
@@ -194,6 +193,7 @@ class JobAdmin(admin.ModelAdmin):
         "processing_error_preview",
         "delivery_error_preview",
         "ack_finished_at",
+        "ack_cleanup_finished_at",
         "processing_started_at",
         "processing_finished_at",
         "delivery_started_at",
@@ -204,6 +204,7 @@ class JobAdmin(admin.ModelAdmin):
     search_fields = ["processing_error", "delivery_error"]
     list_filter = (
         "created_at",
+        "ack_cleanup_finished_at",
         "processing_started_at",
         "processing_finished_at",
         "delivery_started_at",
@@ -231,6 +232,7 @@ class JobAdmin(admin.ModelAdmin):
             {
                 "fields": (
                     "ack_finished_at",
+                    "ack_cleanup_finished_at",
                     "processing_started_at",
                     "processing_finished_at",
                     "delivery_started_at",
@@ -254,6 +256,7 @@ class JobAdmin(admin.ModelAdmin):
         "processing_error",
         "delivery_error",
         "ack_finished_at",
+        "ack_cleanup_finished_at",
         "processing_started_at",
         "processing_finished_at",
         "delivery_started_at",
@@ -304,10 +307,13 @@ class JobAdmin(admin.ModelAdmin):
         reorder those Jobs: they stay finished, and only later unfinished Jobs
         wait for it.
 
-        ``ack_finished_at`` is reset as well, and the queued chain runs the ACK
-        attempt before processing, so a replayed Job goes through the same
-        ACK → processing lifecycle as a new one. Delivery retries leave the ACK
-        state alone: they never re-run processing or re-add the reaction.
+        ``ack_finished_at``, ``ack_reaction``, and
+        ``ack_cleanup_finished_at`` are reset as well, and the queued chain runs
+        the ACK attempt before processing, so a replayed Job goes through the
+        same ACK → processing → ACK cleanup lifecycle as a new one. Because the
+        subscriber sequence is locked, the reset waits for an active cleanup
+        transaction and cannot race it. Delivery retries leave both ACK states
+        alone: they never re-run processing or re-add the reaction.
         """
         pks = list(queryset.values_list("pk", flat=True))
         reopen_pks: list[int] = []
@@ -330,6 +336,8 @@ class JobAdmin(admin.ModelAdmin):
                 JobAttachment.objects.filter(job_id__in=reopen_pks).delete()
                 reopened = Job.objects.filter(pk__in=reopen_pks).update(
                     ack_finished_at=None,
+                    ack_reaction="",
+                    ack_cleanup_finished_at=None,
                     processing_started_at=None,
                     processing_finished_at=None,
                     raw_output=None,
@@ -359,11 +367,13 @@ class JobAdmin(admin.ModelAdmin):
     ) -> None:
         """Reopen selected Jobs for delivery without bypassing FIFO.
 
-        The cursor, attachments, and subscriber identifiers are preserved.
-        The subscriber's Job sequence is locked while each Job is checked and
-        reset; a Job with an active delivery claim is skipped. The enqueued
-        tasks still pass through ``ready_for_delivery()``, so a Job whose
-        earlier sibling is unfinished waits for its turn.
+        The cursor, attachments, subscriber identifiers, and a finished ACK
+        cleanup state are preserved. The subscriber's Job sequence is locked
+        while each Job is checked and reset; a Job with an active delivery
+        claim is skipped. The planner still prepends the cleanup attempt when
+        it never finished, and the enqueued tasks pass through
+        ``ready_for_delivery()``, so a Job whose earlier sibling is unfinished
+        waits for its turn.
         """
         pks = list(queryset.values_list("pk", flat=True))
         reopen_pks: list[int] = []
@@ -392,7 +402,7 @@ class JobAdmin(admin.ModelAdmin):
                     updated_at=timezone.now(),
                 )
         for pk in reopen_pks:
-            async_task("django_telegram_q2.telegram.tasks.telegram_deliver", pk)
+            enqueue_delivery(pk)
         self.message_user(
             request,
             f"Reopened {reopened} job(s) for delivery; skipped {skipped} "

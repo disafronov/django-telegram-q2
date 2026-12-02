@@ -7,11 +7,10 @@ from typing import Any
 from django.db import transaction
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
-from django_q.tasks import async_task
 
 from .attachments import get_attachment_storage_for
 from .models import Job, JobAttachment
-from .tasks import enqueue_ack_chain, enqueue_next_processing
+from .tasks import enqueue_ack_chain, enqueue_delivery, enqueue_next_processing
 
 logger = logging.getLogger(__name__)
 
@@ -42,15 +41,15 @@ def job_on_completion(
     ):
         job_pk = instance.pk
         logger.debug(
-            "Signal: job %d processing completed — scheduling delivery and "
-            "the next processing Job",
+            "Signal: job %d processing completed — scheduling ACK cleanup and "
+            "delivery, and the next processing Job",
             job_pk,
         )
-        transaction.on_commit(
-            lambda: async_task(
-                "django_telegram_q2.telegram.tasks.telegram_deliver", job_pk
-            )
-        )
+        # Delivery is scheduled through the cleanup-aware planner: a Job whose
+        # cleanup already finished goes straight to delivery, while a fresh
+        # result gets one ordered ACK cleanup -> delivery chain. The persisted
+        # ack_cleanup_finished_at remains the actual gate.
+        transaction.on_commit(lambda: enqueue_delivery(job_pk))
         # Processing of a subscriber is one FIFO sequence. The next Job may
         # run as soon as this one finishes, even while its delivery is still
         # in progress.

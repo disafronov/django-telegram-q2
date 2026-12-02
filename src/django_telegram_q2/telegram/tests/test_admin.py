@@ -306,6 +306,7 @@ class JobAdminTests(TestCase):
                 "processing_error_preview",
                 "delivery_error_preview",
                 "ack_finished_at",
+                "ack_cleanup_finished_at",
                 "processing_started_at",
                 "processing_finished_at",
                 "delivery_started_at",
@@ -337,6 +338,7 @@ class JobAdminTests(TestCase):
                     {
                         "fields": (
                             "ack_finished_at",
+                            "ack_cleanup_finished_at",
                             "processing_started_at",
                             "processing_finished_at",
                             "delivery_started_at",
@@ -363,6 +365,7 @@ class JobAdminTests(TestCase):
                 "processing_error",
                 "delivery_error",
                 "ack_finished_at",
+                "ack_cleanup_finished_at",
                 "processing_started_at",
                 "processing_finished_at",
                 "delivery_started_at",
@@ -421,6 +424,8 @@ class JobAdminTests(TestCase):
             raw_input=[],
             raw_output=[],
             ack_finished_at=self.job.created_at,
+            ack_reaction="\U0001f914",
+            ack_cleanup_finished_at=self.job.created_at,
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             processing_error="processing down",
@@ -432,6 +437,9 @@ class JobAdminTests(TestCase):
         admin.retry_jobs(request, Job.objects.filter(pk=job.pk))
 
         job.refresh_from_db()
+        self.assertIsNone(job.ack_finished_at)
+        self.assertEqual(job.ack_reaction, "")
+        self.assertIsNone(job.ack_cleanup_finished_at)
         self.assertIsNone(job.processing_started_at)
         self.assertIsNone(job.processing_finished_at)
         self.assertIsNone(job.raw_output)
@@ -507,7 +515,7 @@ class JobAdminTests(TestCase):
         self.assertFalse(get_attachment_storage().exists(name))
         self.assertFalse(JobAttachment.objects.filter(pk=attachment.pk).exists())
 
-    @patch("django_telegram_q2.telegram.admin.async_task")
+    @patch("django_telegram_q2.telegram.admin.enqueue_delivery")
     def test_retry_delivery_jobs_preserves_cursor_and_attachments(self, mock_async):
         admin = JobAdmin(Job, AdminSite())
         request = MagicMock()
@@ -519,6 +527,7 @@ class JobAdminTests(TestCase):
             raw_input=[],
             raw_output=[],
             delivery_cursor=2,
+            ack_cleanup_finished_at=self.job.created_at,
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             delivery_started_at=self.job.created_at,
@@ -538,11 +547,9 @@ class JobAdminTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.delivery_cursor, 2)
         self.assertTrue(JobAttachment.objects.filter(pk=attachment.pk).exists())
-        mock_async.assert_called_once_with(
-            "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
-        )
+        mock_async.assert_called_once_with(job.pk)
 
-    @patch("django_telegram_q2.telegram.admin.async_task")
+    @patch("django_telegram_q2.telegram.admin.enqueue_delivery")
     def test_retry_delivery_jobs_resets_and_requeues(self, mock_async):
         admin = JobAdmin(Job, AdminSite())
         request = MagicMock()
@@ -553,6 +560,7 @@ class JobAdminTests(TestCase):
             chat_id=2005,
             raw_input=[],
             raw_output=[],
+            ack_cleanup_finished_at=self.job.created_at,
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             delivery_started_at=self.job.created_at,
@@ -574,13 +582,12 @@ class JobAdminTests(TestCase):
         self.assertIsNone(job.delivery_next_retry_at)
         # A delivery retry neither re-runs processing nor resets the ACK.
         self.assertEqual(job.ack_finished_at, self.job.created_at)
+        self.assertEqual(job.ack_cleanup_finished_at, self.job.created_at)
         self.assertIsNotNone(job.processing_finished_at)
-        mock_async.assert_called_once_with(
-            "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
-        )
+        mock_async.assert_called_once_with(job.pk)
 
     @patch("django_telegram_q2.telegram.admin.enqueue_ack_chain")
-    @patch("django_telegram_q2.telegram.admin.async_task")
+    @patch("django_telegram_q2.telegram.admin.enqueue_delivery")
     def test_retry_delivery_does_not_schedule_the_ack_chain(
         self, mock_async, mock_chain
     ):
@@ -592,6 +599,7 @@ class JobAdminTests(TestCase):
             chat_id=2006,
             raw_input=[],
             raw_output=[],
+            ack_cleanup_finished_at=self.job.created_at,
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             ack_finished_at=self.job.created_at,
@@ -600,11 +608,9 @@ class JobAdminTests(TestCase):
         admin.retry_delivery_jobs(MagicMock(), Job.objects.filter(pk=job.pk))
 
         mock_chain.assert_not_called()
-        mock_async.assert_called_once_with(
-            "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
-        )
+        mock_async.assert_called_once_with(job.pk)
 
-    @patch("django_telegram_q2.telegram.admin.async_task")
+    @patch("django_telegram_q2.telegram.admin.enqueue_delivery")
     def test_retry_delivery_resumes_the_error_message_without_cleanup(self, mock_async):
         admin = JobAdmin(Job, AdminSite())
         admin.message_user = MagicMock()
@@ -636,9 +642,7 @@ class JobAdminTests(TestCase):
         self.assertIsNone(job.delivery_next_retry_at)
         self.assertIsNone(job.delivery_error)
         self.assertIsNotNone(job.ack_finished_at)
-        mock_async.assert_called_once_with(
-            "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
-        )
+        mock_async.assert_called_once_with(job.pk)
 
     @patch("django_telegram_q2.telegram.admin.enqueue_ack_chain")
     def test_retry_jobs_skips_active_processing(self, mock_chain):
@@ -682,6 +686,7 @@ class JobAdminTests(TestCase):
             chat_id=2011,
             raw_input=[],
             raw_output=[],
+            ack_cleanup_finished_at=self.job.created_at,
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             delivery_started_at=self.job.created_at,
@@ -702,7 +707,7 @@ class JobAdminTests(TestCase):
         mock_chain.assert_not_called()
         self.assertIn("skipped 1", admin.message_user.call_args.args[1])
 
-    @patch("django_telegram_q2.telegram.admin.async_task")
+    @patch("django_telegram_q2.telegram.admin.enqueue_delivery")
     def test_retry_delivery_jobs_skips_active_delivery(self, mock_async):
         admin = JobAdmin(Job, AdminSite())
         request = MagicMock()
@@ -714,6 +719,7 @@ class JobAdminTests(TestCase):
             raw_input=[],
             raw_output=[],
             delivery_cursor=1,
+            ack_cleanup_finished_at=self.job.created_at,
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             delivery_started_at=self.job.created_at,
@@ -812,7 +818,7 @@ class JobAdminTests(TestCase):
         "django_telegram_q2.telegram.admin._lock_subscriber_jobs",
         return_value={},
     )
-    @patch("django_telegram_q2.telegram.admin.async_task")
+    @patch("django_telegram_q2.telegram.admin.enqueue_delivery")
     def test_retry_delivery_skips_job_missing_from_lock(
         self,
         mock_async,
@@ -827,7 +833,7 @@ class JobAdminTests(TestCase):
         mock_async.assert_not_called()
         self.assertIn("skipped 1", admin.message_user.call_args.args[1])
 
-    @patch("django_telegram_q2.telegram.admin.async_task")
+    @patch("django_telegram_q2.telegram.admin.enqueue_delivery")
     def test_retry_actions_with_empty_selection(self, mock_async):
         admin = JobAdmin(Job, AdminSite())
         admin.message_user = MagicMock()

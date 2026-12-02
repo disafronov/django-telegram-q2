@@ -81,6 +81,7 @@ class TelegramDeliveryTests(TestCase):
                 if methods is not None
                 else []
             ),
+            "ack_cleanup_finished_at": self.now,
             "processing_started_at": self.now,
             "processing_finished_at": self.now,
         }
