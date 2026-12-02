@@ -10,12 +10,12 @@ under the subscriber's intake lock.
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 from functools import partial
 from typing import Any, Literal
 
 from aiogram.types import CallbackQuery, Message, Update
 from aiogram.utils.serialization import deserialize_telegram_object_to_python
-from django.conf import settings
 from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from django_q.tasks import schedule
@@ -202,9 +202,15 @@ def _callback_ids(callback_query: CallbackQuery) -> tuple[int, int, int, int]:
 
 
 def _lock_open_buffer(bot_id: int, chat_id: int, user_id: int) -> IntakeBuffer | None:
-    """Lock and return the open buffer of one subscriber, if any."""
+    """Lock and return the open buffer of one subscriber, if any.
+
+    Only the buffer row is locked; the joined Bot row stays read-only so the
+    lock order (Bot -> IntakeBuffer -> Job) is preserved and subscribers of one
+    bot remain independent.
+    """
     return (
-        IntakeBuffer.objects.select_for_update()
+        IntakeBuffer.objects.select_for_update(of=("self",))
+        .select_related("bot")
         .filter(
             bot_id=bot_id,
             chat_id=chat_id,
@@ -223,7 +229,11 @@ def _create_open_buffer(
     message_id: int,
     message_date: int,
 ) -> IntakeBuffer:
-    """Create the open buffer of a subscriber holding one event."""
+    """Create the open buffer of a subscriber holding one event.
+
+    ``last_message_ts`` is the Telegram time that decides grouping and flush
+    readiness; ``last_received_at`` is recorded here for observability only.
+    """
     return IntakeBuffer.objects.create(
         bot_id=bot_id,
         chat_id=chat_id,
@@ -248,7 +258,7 @@ def _lock_or_create_buffer(
 
     Two webhook or polling workers can accept events of the same subscriber
     concurrently. The partial unique constraint allows only one open buffer,
-    so a losing insert waits for the winner and then either finds the winning
+    so the losing insert waits for the winner and then either finds the winning
     buffer to append to or finds that a non-debounced event already flushed it,
     in which case it retries against the current state.
 
@@ -297,20 +307,39 @@ def accept_telegram_message(
 ) -> IntakeBuffer:
     """Accumulate a plain text message into its subscriber's intake buffer.
 
-    The subscriber is ``(bot, chat, user)``. Consecutive messages within
-    ``TELEGRAM_INTAKE_DEBOUNCE_SECONDS`` are grouped into one buffer; a message
-    beyond the interval flushes the old buffer into a Job before starting a new
-    one. Messages of different users in the same group chat never share a
-    buffer, and ``message_id`` always points at the most recently accepted
-    message.
+    The subscriber is ``(bot, chat, user)``. With a positive
+    ``Bot.intake_debounce_seconds``, consecutive messages within that interval
+    are grouped into one buffer; a message beyond it flushes the old buffer
+    into a Job before starting a new one. With the default of zero, every
+    accepted Update becomes its own Job immediately: the buffer is created,
+    flushed, and never kept open, so no delayed flush is scheduled.
+
+    Grouping and flush readiness use the same Telegram message clock
+    (``last_message_ts``), so the result does not depend on the transport or on
+    a getUpdates batch boundary. ``last_received_at`` stays informational.
+    Messages of different users in the same group chat never share a buffer,
+    and ``message_id`` always points at the most recently accepted message.
 
     The original update is stored unchanged; grouping only appends it to the
     buffer, preserving arrival order.
     """
-    debounce = getattr(settings, "TELEGRAM_INTAKE_DEBOUNCE_SECONDS", 10)
     chat_id, user_id, message_id = _subscriber_ids(message)
     message_date = int(message.date.timestamp())
     update_payload = _update_payload(update)
+    debounce = bot.intake_debounce_seconds
+
+    if debounce == 0:
+        # Zero debounce still goes through the buffer row: it is the
+        # per-subscriber serialization point that keeps FIFO order even when
+        # two workers accept the subscriber's first Events concurrently.
+        return _flush_direct_event(
+            bot.pk,
+            chat_id,
+            user_id,
+            update_payload,
+            message_id,
+            message_date,
+        )
 
     with transaction.atomic():
         buffer, created = _lock_or_create_buffer(
@@ -351,13 +380,18 @@ def accept_telegram_message(
 
     from django_q.models import Schedule as QSchedule
 
+    next_run = datetime.fromtimestamp(
+        buffer.last_message_ts,
+        tz=dt_timezone.utc,
+    ) + timedelta(seconds=debounce)
+    run_at = max(next_run, timezone.now())
     # q2's schedule() has incomplete stubs — mypy cannot infer the lambda arg type
     transaction.on_commit(
-        lambda pk=buffer.pk: schedule(  # type: ignore[misc]
+        lambda pk=buffer.pk, at=run_at: schedule(  # type: ignore[misc]
             "django_telegram_q2.telegram.tasks._flush_due_buffer",
             pk,
             schedule_type=QSchedule.ONCE,
-            next_run=timezone.now() + timedelta(seconds=debounce),
+            next_run=at,
         )
     )
 
@@ -380,29 +414,52 @@ def accept_direct_event(
     row as a debounced message, flushes any preceding buffer into an earlier
     Job, and only then creates its own Job with one update in ``raw_input``.
     """
-    update_payload = _update_payload(update)
+    _flush_direct_event(
+        bot.pk,
+        chat_id,
+        user_id,
+        _update_payload(update),
+        message_id,
+        event_ts,
+    )
 
+
+def _flush_direct_event(
+    bot_id: int,
+    chat_id: int,
+    user_id: int,
+    update_payload: dict[str, Any],
+    message_id: int,
+    message_date: int,
+) -> IntakeBuffer:
+    """Flush any open buffer and create one Job for a single event.
+
+    The same buffer row serializes direct events (commands, callback queries,
+    and messages under a zero debounce) with buffered messages. A preceding
+    open buffer always becomes an earlier Job, including one that was opened
+    before the bot's debounce setting changed.
+    """
     with transaction.atomic():
         buffer, created = _lock_or_create_buffer(
-            bot.pk,
+            bot_id,
             chat_id,
             user_id,
             update_payload,
             message_id,
-            event_ts,
+            message_date,
         )
         if not created:
-            # Preceding plain messages must become an earlier Job.
             _flush_intake(buffer)
             buffer = _create_open_buffer(
-                bot.pk,
+                bot_id,
                 chat_id,
                 user_id,
                 update_payload,
                 message_id,
-                event_ts,
+                message_date,
             )
         _flush_intake(buffer)
+    return buffer
 
 
 def _update_payload(update: Update) -> dict[str, Any]:

@@ -65,10 +65,12 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
   webhook and transparently falls back to polling when Telegram reports errors
   or the public `BASE_URL` is unavailable. The two never race (a `409` from
   Telegram is tolerated).
-- **Event debouncing.** Consecutive messages in the same chat within
-  `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` are grouped into a single `Job` as an
-  ordered list of unmodified aiogram `Update` objects, so a multi-line thought
-  is processed as one unit without losing event data.
+- **Event debouncing.** Each `Bot` controls its own window through
+  `intake_debounce_seconds`. A positive value groups consecutive plain messages
+  of one subscriber into a single `Job` as an ordered list of unmodified
+  aiogram `Update` objects, so a multi-line thought is processed as one unit
+  without losing event data. The default `0` turns grouping off: every accepted
+  Update becomes its own `Job` immediately.
 - **Encrypted secrets at rest.** Bot API tokens and webhook secrets are stored
   with deterministic AES-SIV encryption (`FIELD_ENCRYPTION_KEY`), while still
   allowing exact-match lookups.
@@ -159,9 +161,6 @@ WEBHOOK_FALLBACK_PENDING_THRESHOLD = 100
 Q2_PROCESSING_STALE_JOB_SECONDS = 3600
 Q2_DELIVERY_STALE_JOB_SECONDS = 3600
 
-# Emoji sent to acknowledge receipt; empty string disables the reaction.
-TELEGRAM_ACK_REACTION = "🤖"
-
 # Attachment storage: "database" (default) or "storage".
 TELEGRAM_ATTACHMENT_STORAGE_BACKEND = "database"
 
@@ -189,9 +188,9 @@ for the package models.
 
 | Model | Purpose |
 | --- | --- |
-| `Bot` | One Telegram bot: encrypted `telegram_api_token`, the native `telegram_bot_id` and `telegram_usernames` fetched from `getMe`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
+| `Bot` | One Telegram bot: encrypted `telegram_api_token`, the native `telegram_bot_id` and `telegram_usernames` fetched from `getMe`, per-bot `intake_debounce_seconds` and `ack_reaction`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
-| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads; NULL only until processing finishes; for a processing failure it is the optional service reaction removal plus the error message) + `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
+| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads; NULL only until processing finishes; for a processing failure it is the optional service reaction removal plus the error message) + `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `ack_reaction` snapshots the service reaction it actually set, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
 | `JobAttachment` | Durable `BufferedInputFile` content keyed by `attach://` identifier and scoped to its `Job`; stores bytes either in a `BinaryField` or through a `FileField`/Django Storage. |
 | `IntakeBuffer` | Mutable accumulator of consecutive events before a `Job` is created; one open buffer per subscriber (`bot` + `chat_id` + `user_id`). `message_id` points at the most recently appended message, and `updates` holds the ordered JSON payload list. |
 
@@ -215,13 +214,22 @@ for queue queries.
      `Job` of its own, attributed to the user who pressed the button.
 
    Messages of different users in one group chat get separate buffers and
-   separate Jobs. Plain text within `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` of the
-   previous message is appended to the open buffer and advances its
-   `message_id`; otherwise the buffer is flushed into a `Job` first. Commands and
-   callback queries are never debounced, so the preceding buffer always becomes
-   an earlier `Job` and the next plain message starts a new buffer. The stored
-   payload is the original update unchanged; grouping only appends it in arrival
-   order. A bot whose `telegram_usernames` is still empty accepts no events.
+   separate Jobs. Plain text within the owning Bot's
+   `intake_debounce_seconds` of the previous accepted message is appended to
+   the open buffer and advances its `message_id`; otherwise the buffer is
+   flushed into a `Job` first. The interval always runs on the Telegram message
+   clock (`IntakeBuffer.last_message_ts`), so webhook and polling boundaries
+   agree and a getUpdates batch boundary cannot split or merge a group. The
+   local receive time (`last_received_at`) is informational and never decides a
+   boundary. With `intake_debounce_seconds = 0` every accepted Update becomes
+   its own `Job` immediately and no delayed flush is scheduled.
+   Commands and callback queries are never debounced, so the preceding buffer
+   always becomes an earlier `Job` and the next plain message starts a new
+   buffer. A buffered message is never dropped when the setting changes: the
+   periodic flush and the next message apply the current value to the open
+   buffer. The stored payload is the original update unchanged; grouping only
+   appends it in arrival order. A bot whose `telegram_usernames` is still empty
+   accepts no events.
 2. **ACK → processing.** A `post_save` signal on the new `Job` enqueues one Q2
    chain — `telegram_ack(job_pk)` followed by `Q2_PROCESSING_FUNC(job_pk)` —
    from `transaction.on_commit()`. Processing starts only after the ACK
@@ -433,23 +441,30 @@ The chain is a scheduling aid, not the guarantee.
 recovery, and the admin retry action. A chain that is lost, duplicated, or
 reordered can therefore delay processing, but never let it bypass the ACK.
 
-A plain message or command is acknowledged with the configured service
-reaction on its source message. A callback query is acknowledged with a native
+A plain message or command is acknowledged with the owning Bot's
+`ack_reaction` on its source message. An empty value disables the service
+reaction without cancelling the ACK stage: the attempt still finishes and keeps
+its place before processing. A callback query is acknowledged with a native
 `answerCallbackQuery` that carries only the callback query identifier: no
 automatic text, no alert, no reaction on a message that holds an inline
-keyboard. That answer does not depend on `TELEGRAM_ACK_REACTION`, and it does not
-wait for earlier Jobs of the subscriber: FIFO governs processing and delivery,
-not the acknowledgement of an event.
+keyboard. That answer is independent of `ack_reaction`, and it does not wait for
+earlier Jobs of the subscriber: FIFO governs processing and delivery, not the
+acknowledgement of an event.
 
 `Job.ack_finished_at` records that the **attempt** finished, whatever its
 outcome:
 
 - the reaction was set, or the callback query was answered;
 - the Bot API call failed (logged, not raised);
-- `TELEGRAM_ACK_REACTION` is empty, so no reaction was set;
+- the Bot's `ack_reaction` is empty, so no reaction was set;
 - the Job has no `message_id` to react to;
 - the reaction was already cleaned up after delivery, so a stale ACK task must
   not revive it.
+
+When the reaction call succeeds, the ACK task stores the exact emoji in
+`Job.ack_reaction`. That snapshot is what the delivery cleanup uses, so clearing
+or changing `Bot.ack_reaction` after the acknowledgement can neither leave the
+service reaction behind nor remove a reaction the package never set.
 
 There is no ACK attempt counter, no ACK error field, and no separate ACK queue:
 one auxiliary attempt per Job is enough, and business processing never depends
@@ -705,9 +720,10 @@ The rules, applied to the source message identified by `Job.chat_id` and
 - a `processing_error` Job persists the removal as the first operation and
   the error message as the second, so the removal is confirmed and its cursor
   persisted before the error message is attempted;
-- with `TELEGRAM_ACK_REACTION` empty no cleanup is added: the package never
-  removes a reaction it was not configured to set. A reaction left over from
-  an earlier configuration change is not removed automatically;
+- the cleanup is planned from `Job.ack_reaction`, the snapshot of what the ACK
+  attempt actually set. An empty snapshot adds no cleanup: the package never
+  removes a reaction it did not set. A later change to `Bot.ack_reaction` does
+  not affect a Job whose ACK already finished;
 - a Job created from a callback query gets no cleanup at all: it was
   acknowledged with `answerCallbackQuery`, and no service reaction was ever set
   on the message carrying the keyboard.
@@ -852,7 +868,6 @@ follow the normal `Job` lifecycle (including any project-specific cleanup).
 | `WEBHOOK_FALLBACK_PENDING_THRESHOLD` | yes | — | `pending_update_count` above which the webhook is considered unhealthy. |
 | `Q2_PROCESSING_STALE_JOB_SECONDS` | yes | — | Age after which a claimed-but-unfinished Job is reset for retry. |
 | `Q2_DELIVERY_STALE_JOB_SECONDS` | yes | — | Age after which a claimed-but-unfinished delivery is reset for retry. |
-| `TELEGRAM_ACK_REACTION` | yes | — | Emoji acknowledgement; `""` disables it. |
 | `TELEGRAM_ATTACHMENT_STORAGE_BACKEND` | no | `database` | Attachment write backend: `database` or `storage`. |
 | `TELEGRAM_ATTACHMENT_STORAGE` | no | `default` | Django `STORAGES` alias used when the attachment backend is `storage`. |
 | `TELEGRAM_DELIVERY_MAX_RETRIES` | no | `5` | Retries after the initial delivery attempt; `0` disables automatic retries. |
@@ -860,7 +875,16 @@ follow the normal `Job` lifecycle (including any project-specific cleanup).
 | `TELEGRAM_DELIVERY_RETRY_MAX_SECONDS` | no | `600` | Cap for the exponential delivery backoff. |
 | `TELEGRAM_DELIVERY_RETRY_JITTER` | no | `0.2` | Positive jitter fraction (`0`–`1`) added to each delay. |
 | `BASE_URL` | no | `""` | Public base URL for webhook registration (empty ⇒ polling only). |
-| `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` | no | `10` | Window for grouping consecutive chat messages into one `Job`. |
+
+### Bot settings
+
+These are fields on each `Bot` record, editable in the Django admin. They are
+not global settings: different bots may use different windows and reactions.
+
+| Bot field | Default | Description |
+| --- | --- | --- |
+| `intake_debounce_seconds` | `0` | Non-negative seconds for grouping consecutive plain messages of one subscriber into one `Job`. `0` makes every accepted Update its own `Job` immediately. |
+| `ack_reaction` | `""` | Emoji set on the source message during ACK. Empty disables the reaction but not the ACK stage. |
 
 | Env var | Required | Description |
 | --- | --- | --- |
@@ -950,6 +974,15 @@ that first confirmation: the first successful `getMe` adopts the bot id, and a
 later token of another Telegram bot is refused and has to be replaced with a
 new `Bot` row instead.
 
+`0013_bot_intake_and_ack_settings` adds
+`Bot.intake_debounce_seconds`, `Bot.ack_reaction`, and the `Job.ack_reaction`
+snapshot. The two Bot fields default to `0` and `""`, and the migration does not
+copy the removed global `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` /
+`TELEGRAM_ACK_REACTION` values: configure each Bot after the upgrade. Existing
+open intake buffers are not dropped; the periodic flush or the next message
+applies the Bot's new window. Jobs acknowledged before the migration have an
+empty `Job.ack_reaction` and therefore get no automatic reaction cleanup.
+
 Recommended upgrade order:
 
 1. Stop all running application instances, including Django web processes and
@@ -963,7 +996,10 @@ Recommended upgrade order:
 6. Update each worker to the `process(*, bot_id, updates) -> (methods, error)`
    signature. `updates` may contain commands and callback queries as well as
    plain messages; filtering them is the application's responsibility.
-7. Restart `qcluster` and leave `telegram_setup` enabled: the first cycle stores
+7. Set `intake_debounce_seconds` and `ack_reaction` on every `Bot` record to
+   replace the removed global settings. The defaults (`0` and `""`) disable
+   grouping and the service reaction.
+8. Restart `qcluster` and leave `telegram_setup` enabled: the first cycle stores
    the bot identity that command matching and intake require.
 
 If you prefer a clean cutover and do not need historical pipeline rows, step 3

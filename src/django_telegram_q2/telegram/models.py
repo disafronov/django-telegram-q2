@@ -1,6 +1,7 @@
 import os
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 from typing import Any
 
 from django.core.exceptions import ValidationError
@@ -189,6 +190,15 @@ class Bot(models.Model):
     # Telegram calls may use a token that a change invalidated.
     telegram_usernames = models.JSONField(default=list, blank=True)
 
+    # Seconds consecutive plain messages of one subscriber are grouped into a
+    # single Job. Zero means every accepted Update becomes its own Job
+    # immediately: no buffer is kept open and no delayed flush is scheduled.
+    intake_debounce_seconds = models.PositiveIntegerField(default=0)
+    # Emoji of the service ACK reaction Telegram sets on the source message.
+    # Empty disables the reaction; the ACK attempt still finishes and keeps its
+    # place in the Job lifecycle.
+    ack_reaction = models.CharField(max_length=64, blank=True, default="")
+
     enabled = models.BooleanField(default=True)
     telegram_update_offset = models.IntegerField(default=0)
     webhook_enabled_at = models.DateTimeField(null=True, blank=True)
@@ -327,6 +337,11 @@ class Job(models.Model):
     # message to react to. Processing requires a finished ACK attempt; the
     # attempt itself is auxiliary and never gates the business result.
     ack_finished_at = models.DateTimeField(null=True, blank=True)
+    # The reaction this Job's ACK attempt actually set, or empty when none was
+    # set. It snapshots the Bot setting at ACK time, so changing or clearing
+    # the Bot reaction later cannot make delivery remove a reaction the package
+    # never set, nor skip the removal of one it did set.
+    ack_reaction = models.CharField(max_length=64, blank=True, default="")
     processing_started_at = models.DateTimeField(null=True, blank=True)
     processing_finished_at = models.DateTimeField(null=True, blank=True)
     delivery_started_at = models.DateTimeField(null=True, blank=True)
@@ -557,7 +572,11 @@ class IntakeBuffer(models.Model):
     # JSON-compatible aiogram Update payloads, in arrival order.
     updates = models.JSONField(default=list)
     message_count = models.PositiveIntegerField(default=1)
+    # Telegram message time of the most recently appended update. It is the
+    # single source of the grouping boundary and flush readiness.
     last_message_ts = models.PositiveBigIntegerField()
+    # Local acceptance time, informational only: it never decides a boundary,
+    # so polling batches and webhook delivery share the same semantics.
     last_received_at = models.DateTimeField()
     flushed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -578,3 +597,20 @@ class IntakeBuffer(models.Model):
 
     def __str__(self) -> str:
         return f"IntakeBuffer #{self.pk} [{self.bot.name}] #{self.chat_id}"
+
+    def is_due(self, now: datetime) -> bool:
+        """Return whether the owning bot's debounce window has elapsed.
+
+        The Telegram message timestamp is the single source of the grouping
+        boundary: intake compares the same timestamp, and the flush tasks ask
+        this method after they locked the row and re-read its current value.
+        Using the message clock makes grouping independent of the transport and
+        of getUpdates batch boundaries. The bot's configuration is read from
+        the related row, so a settings change applies to an already open buffer
+        without losing its events.
+        """
+        deadline = datetime.fromtimestamp(
+            self.last_message_ts,
+            tz=dt_timezone.utc,
+        ) + timedelta(seconds=self.bot.intake_debounce_seconds)
+        return now > deadline

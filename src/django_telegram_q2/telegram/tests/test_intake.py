@@ -3,6 +3,8 @@ from unittest.mock import patch
 from aiogram.types import Update
 from django.db import IntegrityError
 from django.test import TestCase
+from django.utils import timezone
+from django_q.models import Schedule
 
 from ..intake import (
     BUFFER_CREATE_ATTEMPTS,
@@ -101,6 +103,17 @@ def update_texts(payloads: list[dict]) -> list[str]:
     return [Update.model_validate(item).message.text for item in payloads]
 
 
+def stored_update(update_id: int, text: str) -> dict:
+    """Serialize a plain message update for a manually created buffer."""
+    from aiogram.utils.serialization import deserialize_telegram_object_to_python
+
+    update = message_update(update_id, text=text)
+    return deserialize_telegram_object_to_python(
+        update,
+        include_api_method_name=False,
+    )
+
+
 class TelegramUpdateIntakeTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -108,6 +121,7 @@ class TelegramUpdateIntakeTests(TestCase):
             name="intake-bot",
             telegram_api_token="telegram-token",
             telegram_bot_id=111,
+            intake_debounce_seconds=10,
             telegram_usernames=["IntakeBot", "AltIntakeBot"],
         )
 
@@ -216,6 +230,7 @@ class ConcurrentBufferCreationTests(TestCase):
             name="concurrent-bot",
             telegram_api_token="telegram-token",
             telegram_bot_id=111,
+            intake_debounce_seconds=10,
             telegram_usernames=["IntakeBot"],
         )
 
@@ -302,6 +317,7 @@ class CommandIntakeTests(TestCase):
             name="command-bot",
             telegram_api_token="telegram-token",
             telegram_bot_id=111,
+            intake_debounce_seconds=10,
             telegram_usernames=["CommandBot", "AltCommandBot"],
         )
 
@@ -413,6 +429,7 @@ class CallbackQueryIntakeTests(TestCase):
             name="callback-bot",
             telegram_api_token="telegram-token",
             telegram_bot_id=111,
+            intake_debounce_seconds=10,
             telegram_usernames=["CallbackBot"],
         )
 
@@ -581,3 +598,141 @@ class StaleBotInstanceTests(TestCase):
             "accepted",
         )
         self.assertTrue(TelegramUpdateReceipt.objects.exists())
+
+
+class PerBotIntakeSettingsTests(TestCase):
+    """Each Bot controls its own window; the message clock decides."""
+
+    def create_bot(self, name: str, **overrides) -> Bot:
+        values = {
+            "name": name,
+            "telegram_api_token": "telegram-token",
+            "telegram_bot_id": 111,
+            "telegram_usernames": ["SettingsBot"],
+        }
+        values.update(overrides)
+        return Bot.objects.create(**values)
+
+    def job_texts(self) -> list[list[str]]:
+        return [
+            update_texts(job.raw_input)
+            for job in Job.objects.order_by("created_at", "id")
+        ]
+
+    def test_zero_debounce_creates_a_job_for_every_update(self):
+        bot = self.create_bot("immediate-bot")
+
+        self.assertEqual(
+            accept_telegram_update(bot, message_update(100, text="first")),
+            "accepted",
+        )
+        self.assertEqual(
+            accept_telegram_update(bot, message_update(101, text="second")),
+            "accepted",
+        )
+
+        self.assertEqual(self.job_texts(), [["first"], ["second"]])
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True))
+        self.assertFalse(
+            Schedule.objects.filter(
+                func="django_telegram_q2.telegram.tasks._flush_due_buffer"
+            ).exists()
+        )
+
+    def test_zero_debounce_flushes_an_existing_buffer_first(self):
+        bot = self.create_bot("switch-bot", intake_debounce_seconds=10)
+        accept_telegram_update(bot, message_update(100, text="buffered"))
+
+        bot.intake_debounce_seconds = 0
+        bot.save(update_fields=["intake_debounce_seconds"])
+        accept_telegram_update(bot, message_update(101, text="immediate"))
+
+        self.assertEqual(self.job_texts(), [["buffered"], ["immediate"]])
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True))
+
+    def test_grouping_uses_the_telegram_message_clock(self):
+        bot = self.create_bot("clock-bot", intake_debounce_seconds=10)
+
+        accept_telegram_update(bot, message_update(100, date=1000, text="first"))
+        accept_telegram_update(bot, message_update(101, date=1005, text="second"))
+
+        self.assertFalse(Job.objects.exists())
+        buffer = IntakeBuffer.objects.get()
+        self.assertEqual(update_texts(buffer.updates), ["first", "second"])
+
+    def test_grouping_boundary_is_inclusive_for_the_message_clock(self):
+        bot = self.create_bot("boundary-bot", intake_debounce_seconds=10)
+
+        accept_telegram_update(bot, message_update(100, date=1000, text="first"))
+        accept_telegram_update(bot, message_update(101, date=1010, text="second"))
+
+        self.assertFalse(Job.objects.exists())
+        self.assertEqual(
+            update_texts(IntakeBuffer.objects.get().updates),
+            ["first", "second"],
+        )
+
+    def test_message_beyond_the_message_window_starts_a_new_buffer(self):
+        bot = self.create_bot("split-bot", intake_debounce_seconds=10)
+
+        accept_telegram_update(bot, message_update(100, date=1000, text="first"))
+        accept_telegram_update(bot, message_update(101, date=1011, text="second"))
+
+        self.assertEqual(self.job_texts(), [["first"]])
+        self.assertEqual(
+            update_texts(IntakeBuffer.objects.get(flushed_at__isnull=True).updates),
+            ["second"],
+        )
+
+    def test_periodic_flush_applies_each_bot_window(self):
+        slow = self.create_bot("slow-bot", intake_debounce_seconds=3600)
+        immediate = self.create_bot("eventual-bot")
+        now_ts = int(timezone.now().timestamp())
+        slow_buffer = IntakeBuffer.objects.create(
+            bot=slow,
+            chat_id=1,
+            user_id=1,
+            updates=[stored_update(100, "slow")],
+            last_message_ts=now_ts,
+            last_received_at=timezone.now(),
+        )
+        immediate_buffer = IntakeBuffer.objects.create(
+            bot=immediate,
+            chat_id=1,
+            user_id=1,
+            updates=[stored_update(101, "immediate")],
+            last_message_ts=now_ts - 60,
+            last_received_at=timezone.now(),
+        )
+
+        from ..tasks import telegram_flush_intake_buffers
+
+        telegram_flush_intake_buffers()
+
+        slow_buffer.refresh_from_db()
+        immediate_buffer.refresh_from_db()
+        self.assertIsNone(slow_buffer.flushed_at)
+        self.assertIsNotNone(immediate_buffer.flushed_at)
+        self.assertEqual(self.job_texts(), [["immediate"]])
+
+    def test_changing_debounce_flushes_an_open_buffer(self):
+        bot = self.create_bot("shrinking-bot", intake_debounce_seconds=3600)
+        buffer = IntakeBuffer.objects.create(
+            bot=bot,
+            chat_id=1,
+            user_id=1,
+            updates=[stored_update(100, "pending")],
+            last_message_ts=int(timezone.now().timestamp()) - 60,
+            last_received_at=timezone.now(),
+        )
+
+        bot.intake_debounce_seconds = 0
+        bot.save(update_fields=["intake_debounce_seconds"])
+
+        from ..tasks import telegram_flush_intake_buffers
+
+        telegram_flush_intake_buffers()
+
+        buffer.refresh_from_db()
+        self.assertIsNotNone(buffer.flushed_at)
+        self.assertEqual(self.job_texts(), [["pending"]])

@@ -7,11 +7,13 @@ level, so these tests are skipped there. Run them with ``DATABASE_HOST`` set.
 import asyncio
 import threading
 import time
+from datetime import timedelta
 from typing import Any
 from unittest import skipUnless
 from unittest.mock import MagicMock, patch
 
 from aiogram.types import BotFullInfo, WebhookInfo
+from aiogram.utils.serialization import deserialize_telegram_object_to_python
 from django.contrib.admin.sites import AdminSite
 from django.db import connection, transaction
 from django.test import TransactionTestCase, override_settings
@@ -26,6 +28,7 @@ from ..tasks import (
     _manage_webhook_for_bot,
     refresh_bot_identity,
     telegram_deliver,
+    telegram_flush_intake_buffers,
     telegram_ingest,
 )
 from ..worker import Worker
@@ -474,6 +477,7 @@ class ConcurrentAckTests(TransactionTestCase):
             telegram_api_token="telegram-token",
             telegram_bot_id=222,
             telegram_usernames=["RaceBot"],
+            ack_reaction="\U0001f914",
         )
 
     def job(self, **overrides) -> Job:
@@ -681,6 +685,7 @@ class ConcurrentIntakeTests(TransactionTestCase):
             telegram_api_token="telegram-token",
             telegram_bot_id=123,
             telegram_usernames=["RaceBot"],
+            intake_debounce_seconds=10,
         )
 
     def start(self, target, errors: list[BaseException]) -> threading.Thread:
@@ -815,6 +820,101 @@ class ConcurrentIntakeTests(TransactionTestCase):
             [job.raw_input[0]["callback_query"]["data"] for job in jobs],
             ["first", "second"],
         )
+
+    def test_zero_debounce_serializes_concurrent_first_jobs(self):
+        self.bot.intake_debounce_seconds = 0
+        self.bot.save(update_fields=["intake_debounce_seconds"])
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        def earlier() -> None:
+            with transaction.atomic():
+                accept_telegram_update(
+                    self.bot,
+                    intake_message(100, text="first"),
+                )
+                entered.set()
+                release.wait(10)
+
+        def later() -> None:
+            accept_telegram_update(
+                self.bot,
+                intake_message(101, text="second"),
+            )
+
+        holder = self.start(earlier, errors)
+        self.assertTrue(entered.wait(10))
+        contender = self.start(later, errors)
+        time.sleep(0.3)
+        # The first agent created and flushed its buffer inside an uncommitted
+        # transaction; the second cannot create the subscriber's first Job in
+        # parallel and must not overtake it.
+        self.assertFalse(Job.objects.exists())
+
+        release.set()
+        holder.join(10)
+        contender.join(10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(job_event_kinds(), [["first"], ["second"]])
+        self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True).exists())
+
+    def test_periodic_flush_does_not_flush_a_concurrently_appended_buffer(self):
+        buffer = IntakeBuffer.objects.create(
+            bot=self.bot,
+            chat_id=1,
+            user_id=1,
+            updates=[
+                deserialize_telegram_object_to_python(
+                    intake_message(100, text="first"),
+                    include_api_method_name=False,
+                )
+            ],
+            last_message_ts=1700000000,
+            last_received_at=timezone.now() - timedelta(seconds=60),
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        def append_under_lock() -> None:
+            with transaction.atomic():
+                locked = IntakeBuffer.objects.select_for_update().get(pk=buffer.pk)
+                locked.updates = [
+                    *locked.updates,
+                    deserialize_telegram_object_to_python(
+                        intake_message(101, text="second"),
+                        include_api_method_name=False,
+                    ),
+                ]
+                locked.last_message_ts = int(timezone.now().timestamp())
+                locked.last_received_at = timezone.now()
+                locked.save(
+                    update_fields=[
+                        "updates",
+                        "last_message_ts",
+                        "last_received_at",
+                    ]
+                )
+                entered.set()
+                release.wait(10)
+
+        holder = self.start(append_under_lock, errors)
+        self.assertTrue(entered.wait(10))
+
+        # The buffer row is locked by the append; the backstop must not flush
+        # the stale snapshot it selected before the lock.
+        telegram_flush_intake_buffers()
+        self.assertFalse(Job.objects.exists())
+
+        release.set()
+        holder.join(10)
+        self.assertEqual(errors, [])
+
+        # After the append commits, the buffer is fresh and still not due.
+        telegram_flush_intake_buffers()
+        self.assertFalse(Job.objects.exists())
 
     def test_direct_event_waits_for_a_concurrent_buffer_flush(self):
         entered = threading.Event()
@@ -1110,6 +1210,7 @@ class SharedBotLockTests(TransactionTestCase):
             telegram_api_token="123456:ABC-DEF1234abcdef",
             telegram_bot_id=111,
             telegram_usernames=["LockBot"],
+            intake_debounce_seconds=10,
         )
 
     def start(self, target, errors: list[BaseException]) -> threading.Thread:
