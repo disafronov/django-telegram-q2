@@ -34,7 +34,7 @@ class JobSelectionPredicatesTests(TestCase):
             bot=bot,
             reply_target="3",
             raw_input=[],
-            raw_output="some response",
+            raw_output=[],
             processing_started_at=now,
             processing_finished_at=now,
         )
@@ -91,7 +91,7 @@ class DerivedJobStatesTests(TestCase):
             raw_input=[],
             processing_started_at=now,
             processing_finished_at=now,
-            raw_output="resp",
+            raw_output=[],
         )
         cls.failed = Job.objects.create(
             bot=bot,

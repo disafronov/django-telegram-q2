@@ -5,13 +5,13 @@ from datetime import timedelta
 
 from aiogram import Bot as TelegramBot
 from aiogram.exceptions import TelegramAPIError, TelegramConflictError
-from aiogram.types import BufferedInputFile, ReactionTypeEmoji
+from aiogram.types import ReactionTypeEmoji
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
 from ..common.sanitize import sanitize_error
-from .documents import detect_document_format, document_format_filename
+from . import outputs
 from .intake import _flush_intake, accept_telegram_update
 from .models import Bot, IntakeBuffer, Job
 from .sdk import run_bot
@@ -322,28 +322,35 @@ def telegram_deliver(job_pk: int | None = None) -> None:
 
             run_bot(token, _send_error)
         else:
+            methods = outputs.restore_methods(job)
+            cursor = job.delivery_cursor or 0
             logger.info(
-                "Delivery: job %d — sending response to chat %s (%d chars)",
+                "Delivery: job %d — executing %d operation(s) from cursor %d "
+                "to chat %s",
                 job.pk,
+                len(methods),
+                cursor,
                 reply_target,
-                len(job.raw_output or ""),
             )
-            raw_output = job.raw_output or ""
-            document_format = detect_document_format(raw_output)
 
-            async def _send_document(telegram_bot: TelegramBot) -> None:
-                await telegram_bot.send_document(
-                    chat_id=reply_target,
-                    document=BufferedInputFile(
-                        raw_output.encode("utf-8"),
-                        filename=document_format_filename(job.pk, document_format),
-                    ),
-                    caption="Response is attached as a text file.",
-                    reply_to_message_id=reply_to_message_id,
-                    allow_sending_without_reply=reply_to_message_id is not None,
+            if cursor < len(methods):
+                for index in range(cursor, len(methods)):
+                    method = methods[index]
+                    run_bot(token, lambda telegram_bot: telegram_bot(method))
+                    # Persist progress after each confirmed API call. A crash
+                    # between the call and this update may repeat the
+                    # operation on retry.
+                    Job.objects.filter(pk=job.pk).update(
+                        delivery_cursor=index + 1,
+                        updated_at=timezone.now(),
+                    )
+            elif cursor > len(methods):
+                logger.warning(
+                    "Delivery: job %d cursor %d exceeds %d operation(s)",
+                    job.pk,
+                    cursor,
+                    len(methods),
                 )
-
-            run_bot(token, _send_document)
         job.delivery_finished_at = timezone.now()
         logger.info("Delivery: job %d completed", job.pk)
     except Exception as exc:

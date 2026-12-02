@@ -1,10 +1,13 @@
+import os
 import secrets
 from datetime import datetime
 
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q
 
 from ..common.fields import EncryptedCharField
+from .storage import get_attachment_storage
 
 
 def generate_webhook_secret() -> str:
@@ -113,7 +116,9 @@ class Job(models.Model):
     reply_to_message_id = models.PositiveBigIntegerField(null=True, blank=True)
     # JSON-compatible aiogram Update payloads, in the order they were accepted.
     raw_input = models.JSONField(default=list)
-    raw_output = models.TextField(null=True, blank=True)
+    # JSON list of serialized aiogram TelegramMethod payloads; [] is success.
+    raw_output = models.JSONField(null=True, blank=True)
+    delivery_cursor = models.PositiveIntegerField(default=0)
     processing_error = models.TextField(null=True, blank=True)
     delivery_error = models.TextField(null=True, blank=True)
 
@@ -222,6 +227,58 @@ class Job(models.Model):
 
     def __str__(self) -> str:
         return f"Job #{self.pk} [{self.bot.name}]"
+
+
+def attachment_upload_path(instance: "JobAttachment", filename: str) -> str:
+    """Build a storage path scoped to the job and attachment identifier."""
+    safe_filename = os.path.basename(filename) or instance.attach_id
+    safe_id = instance.attach_id.replace("/", "_").replace("\\", "_")
+    return f"telegram-attachments/{instance.job_id}/{safe_id}/{safe_filename}"
+
+
+class JobAttachment(models.Model):
+    """A binary aiogram InputFile referenced by an ``attach://`` name."""
+
+    job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="attachments")
+    attach_id = models.CharField(max_length=255)
+    filename = models.CharField(max_length=255, blank=True)
+    content = models.BinaryField(null=True, blank=True)
+    file = models.FileField(
+        upload_to=attachment_upload_path,
+        storage=get_attachment_storage,
+        max_length=255,
+        blank=True,
+        default="",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Job Attachment"
+        verbose_name_plural = "Job Attachments"
+        app_label = "telegram"
+        db_table = "telegram_jobattachment"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["job", "attach_id"],
+                name="tg_uniq_attachment_per_job",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    (models.Q(content__isnull=False) & models.Q(file=""))
+                    | (models.Q(content__isnull=True) & ~models.Q(file=""))
+                ),
+                name="tg_attachment_exactly_one_storage",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"Attachment {self.attach_id} for job #{self.job_id}"
+
+    def clean(self) -> None:
+        """Require exactly one of the database or storage payload fields."""
+        super().clean()
+        if (self.content is not None) == bool(self.file):
+            raise ValidationError("Exactly one of content or file must be populated.")
 
 
 class IntakeBuffer(models.Model):

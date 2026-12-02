@@ -6,11 +6,11 @@ from typing import Any
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models.signals import post_save
+from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 from django_q.tasks import async_task
 
-from .models import Job
+from .models import Job, JobAttachment
 
 logger = logging.getLogger(__name__)
 
@@ -50,3 +50,31 @@ def job_on_completion(
                 "django_telegram_q2.telegram.tasks.telegram_deliver", job_pk
             )
         )
+
+
+@receiver(post_delete, sender=JobAttachment)
+def attachment_on_delete(
+    sender: type[JobAttachment],
+    instance: JobAttachment,
+    **kwargs: Any,
+) -> None:
+    """Delete the physical Storage file after the DB deletion commits."""
+    if not instance.file:
+        return
+
+    storage = instance.file.storage
+    name = instance.file.name
+    if name is None:
+        return
+
+    def _delete() -> None:
+        try:
+            storage.delete(name)
+        except Exception:
+            logger.warning(
+                "Failed to delete attachment file %s from storage",
+                name,
+                exc_info=True,
+            )
+
+    transaction.on_commit(_delete)

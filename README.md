@@ -12,7 +12,7 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
                                      Job (JSON Update list) ──► processing worker (your code)
                                                                         │
                                                                         ▼
-                                                                 raw_output / error
+                                                      raw_output (TelegramMethod list) + JobAttachment
                                                                         │
                                               telegram_deliver ◄────────┘
                                                    │
@@ -29,6 +29,16 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
 - **Native aiogram events.** `Job.raw_input` and `IntakeBuffer.updates` store
   the original Telegram updates as JSON payloads produced by aiogram's own
   serializer. No custom event classes or extracted-text fallbacks are used.
+- **Native aiogram methods out.** `Worker.process()` returns
+  `aiogram.methods.TelegramMethod` instances. The package serializes them,
+  persists them before delivery, and executes them through the same aiogram
+  `Bot` used for transport — no package-specific response types.
+- **Durable attachments.** `BufferedInputFile` payloads are stored in
+  `JobAttachment` rows (database binary or Django Storage) and reattached to
+  methods at delivery time. File IDs and URL strings stay plain strings.
+- **Resumable delivery.** `Job.delivery_cursor` records the next operation to
+  execute, so retrying delivery resumes after the last confirmed Telegram call
+  instead of repeating the whole sequence.
 - **Idempotent intake.** Durable per-bot update receipts deduplicate Telegram
   retries across both webhook and polling transport paths before buffering.
 - **Webhook *and* long-polling ingest.** `telegram_setup` heals/registers the
@@ -125,6 +135,12 @@ Q2_DELIVERY_STALE_JOB_SECONDS = 3600
 
 # Emoji sent to acknowledge receipt; empty string disables the reaction.
 TELEGRAM_ACK_REACTION = "🤖"
+
+# Attachment storage: "database" (default) or "storage".
+TELEGRAM_ATTACHMENT_STORAGE_BACKEND = "database"
+
+# Django STORAGES alias used when the backend is "storage".
+TELEGRAM_ATTACHMENT_STORAGE = "default"
 ```
 
 ### 4. Migrate
@@ -142,7 +158,8 @@ for the package models.
 | --- | --- |
 | `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
-| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → (`raw_output` \| `processing_error`) → delivery state. Carries DB-level check constraints and partial indexes for queue queries. |
+| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads) or `processing_error` → delivery state. `delivery_cursor` tracks the next operation to execute. Carries DB-level check constraints and partial indexes for queue queries. |
+| `JobAttachment` | Durable `BufferedInputFile` content keyed by `attach://` identifier and scoped to its `Job`; stores bytes either in a `BinaryField` or through a `FileField`/Django Storage. |
 | `IntakeBuffer` | Mutable accumulator of consecutive chat events before a `Job` is created; one open buffer per `bot`+`chat`. Its `updates` field holds the ordered JSON payload list. |
 
 `Job.objects` is a `JobQuerySet` with `ready_for_processing()`,
@@ -161,16 +178,21 @@ for queue queries.
    appends it in arrival order.
 2. **Processing.** A `post_save` signal on the new `Job` enqueues
    `Q2_PROCESSING_FUNC(job_pk)`. `Worker.run` restores the stored payloads into
-   native `aiogram.types.Update` objects, calls your `process()`, stores the
-   result on the `Job`, and a second signal enqueues `telegram_deliver`.
-3. **Delivery.** `telegram_deliver` sends `raw_output` back to the chat as a
-   text document (format auto-detected as HTML/Markdown/plain text), or the
-   `processing_error` as a plain message. On failure it records `delivery_error`,
-   marks the delivery attempt as finished, and re-raises. Retrying remains an
-   explicit admin action. A claimed delivery that ends without either a result or
-   an error is reset after `Q2_DELIVERY_STALE_JOB_SECONDS` and retried by the
-   periodic delivery task. This provides at-least-once delivery, so an ambiguous
-   interruption may produce a duplicate Telegram message.
+   native `aiogram.types.Update` objects, calls your `process()`, serializes the
+   returned `TelegramMethod` list and attachments, and only then persists
+   `processing_finished_at`; a second signal enqueues `telegram_deliver`.
+   A serialization failure is stored as `processing_error`, so no delivery of a
+   partially written result occurs.
+3. **Delivery.** `telegram_deliver` restores the stored methods and their
+   `BufferedInputFile` attachments, then executes them sequentially through
+   `run_bot()`. After each confirmed Telegram call it advances
+   `Job.delivery_cursor`. If the `processing_error` path is active, it sends the
+   error as a plain message instead. Delivery failures record `delivery_error`,
+   mark the attempt finished, and re-raise; retrying resumes from the saved
+   cursor. A claimed delivery that ends without either a result or an error is
+   reset after `Q2_DELIVERY_STALE_JOB_SECONDS` and retried by the periodic
+   delivery task. This is at-least-once delivery: an interruption between a
+   successful Telegram call and the cursor update may repeat that operation.
 
 `telegram_setup`, `telegram_ingest`, `telegram_deliver`,
 `telegram_flush_intake_buffers` and your processing function are all managed
@@ -178,24 +200,31 @@ for queue queries.
 edit is reverted, any delete is recreated) via `pre_save`/`post_delete`
 handlers.
 
-Telegram Bot API calls and update deserialization are delegated to
-[aiogram](https://github.com/aiogram/aiogram). Stored event payloads are
-produced by aiogram's JSON-compatible object dumper and restored with
-`Update.model_validate`, so field aliases, nested objects, enums, and Telegram
-timestamps stay SDK-native. Each synchronous Q2 task opens a short-lived event
-loop and a dedicated aiogram `Bot` session, then closes the session before
-returning — no dispatcher, background process, or persistent event loop is
-started.
+Telegram Bot API calls, incoming update deserialization, and outgoing method
+serialization are delegated to [aiogram](https://github.com/aiogram/aiogram).
+Incoming payloads are produced by aiogram's JSON-compatible object dumper and
+restored with `Update.model_validate`. Outgoing methods are serialized with
+`deserialize_telegram_object()`, which adds the concrete `"method"` name; the
+package restores them through a registry built from `aiogram.methods.__all__`
+and `TelegramMethod.model_validate()`. Field aliases, nested objects, enums,
+`Default` sentinels, and Telegram timestamps stay SDK-native. Each synchronous
+Q2 task opens a short-lived event loop and a dedicated aiogram `Bot` session,
+then closes the session before returning — no dispatcher, background process,
+or persistent event loop is started.
 
 ## Implementing a worker
 
 Subclass `django_telegram_q2.telegram.worker.Worker` and implement `process()`.
 The worker receives `bot_id` and the restored, ordered `aiogram.types.Update`
-objects — never ORM models or Telegram `Bot` instances:
+objects — never ORM models or Telegram `Bot` instances. It returns native
+`aiogram.methods.TelegramMethod` instances (or an empty list for a successful
+result with no outgoing operations):
 
 ```python
 # myproject/workers.py
-from aiogram.types import Update
+from aiogram.methods import SendDocument, SendMessage
+from aiogram.methods.base import TelegramMethod
+from aiogram.types import BufferedInputFile, ReplyParameters, Update
 
 from django_telegram_q2.telegram.worker import Worker
 
@@ -211,20 +240,63 @@ class EchoWorker(Worker):
         *,
         bot_id: int,
         updates: list[Update],
-    ) -> tuple[str | None, str | None]:
+    ) -> tuple[list[TelegramMethod] | None, str | None]:
         texts = [
             update.message.text
             for update in updates
             if update.message is not None and update.message.text is not None
         ]
-        # Return (result, None) on success,
+        if not texts:
+            return [], None
+
+        message = next(
+            update.message for update in updates if update.message is not None
+        )
+        chat_id = message.chat.id
+        reply_to = message.message_id
+        answer = "\n".join(texts)
+
+        # Return (methods, None) on success,
         # return (None, "error message") on a handled error (no re-raise),
         # or raise on an unexpected failure (re-raised by run()).
-        return "\n".join(texts), None
+        if len(answer) <= 4096:
+            return [
+                SendMessage(
+                    chat_id=chat_id,
+                    text=answer,
+                    reply_parameters=ReplyParameters(message_id=reply_to),
+                )
+            ], None
+
+        return [
+            SendDocument(
+                chat_id=chat_id,
+                document=BufferedInputFile(
+                    answer.encode("utf-8"),
+                    filename="response.txt",
+                ),
+                caption="Response is attached as a text file.",
+                reply_parameters=ReplyParameters(message_id=reply_to),
+            )
+        ], None
 
 
 def process_job(job_pk: int) -> None:
     EchoWorker().run(job_pk)
+```
+
+Multiple operations are executed in order; the example below sends a message
+and then a document:
+
+```python
+return [
+    SendMessage(chat_id=chat_id, text="Generating the report…"),
+    SendDocument(
+        chat_id=chat_id,
+        document=BufferedInputFile(report_bytes, filename="report.pdf"),
+        caption="Report",
+    ),
+], None
 ```
 
 ```python
@@ -234,8 +306,94 @@ Q2_PROCESSING_FUNC = "myproject.workers.process_job"
 
 `Worker.run` handles Job selection, locking (`skip_locked`), transaction
 management, stale-Job reset, deserializing `raw_input` into `Update` objects,
-and persisting the outcome. A deserialization failure is recorded on the `Job`
-as `processing_error` inside the same error-handling block as worker failures.
+serializing the returned methods (including attachments), and persisting the
+outcome before delivery is scheduled. Deserialization and serialization
+failures are recorded on the `Job` as `processing_error` inside the same
+error-handling block as worker failures.
+
+## Attachments and supported InputFile types
+
+The package supports:
+
+- Telegram `file_id` strings;
+- plain URL strings (Telegram downloads the file itself);
+- `aiogram.types.BufferedInputFile`.
+
+`BufferedInputFile` content is stored in `JobAttachment`, keyed by the
+`attach://` identifier generated by aiogram. The original filename is kept.
+At delivery time the package recursively replaces `attach://` references with
+new `BufferedInputFile` objects, including nested `SendMediaGroup.media` lists.
+
+`FSInputFile`, `URLInputFile`, and arbitrary `InputFile` subclasses are **not**
+supported as durable attachments: their content depends on a local path, a
+remote URL, or custom behavior that cannot be reproduced from JSON. Returning
+one raises an explicit serialization error; the Job records `processing_error`
+and nothing is silently dropped. For those cases, return a file ID or URL
+string instead, or implement a custom storage decision outside this package.
+
+### Attachment storage backends
+
+Two write backends are available:
+
+```python
+# Store bytes in the database (default).
+TELEGRAM_ATTACHMENT_STORAGE_BACKEND = "database"
+
+# Store bytes through Django Storage.
+TELEGRAM_ATTACHMENT_STORAGE_BACKEND = "storage"
+TELEGRAM_ATTACHMENT_STORAGE = "default"  # alias from settings.STORAGES
+```
+
+With `storage`, configure a dedicated alias if desired:
+
+```python
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "attachments": {
+        "BACKEND": "myproject.storage.ExternalStorage",
+    },
+}
+TELEGRAM_ATTACHMENT_STORAGE_BACKEND = "storage"
+TELEGRAM_ATTACHMENT_STORAGE = "attachments"
+```
+
+The backend choice affects only new writes. Existing attachments are read from
+whichever field is populated (`content` or `file`), so changing the setting does
+not orphan previously stored attachments. `JobAttachment` enforces exactly one
+populated storage field both in `clean()` and through a database check
+constraint; `b""` is valid database content and is distinct from `NULL`.
+
+For distributed deployments using `storage`, every web/worker/delivery process
+must resolve the same storage alias to shared storage with the same credentials.
+A local `FileSystemStorage` path is not shared between hosts; use the database
+backend or a shared external backend.
+
+### Delivery replay and consistency limits
+
+`Job.delivery_cursor` is the index of the next operation. After each confirmed
+Telegram call the cursor is advanced, so retrying delivery resumes at the next
+operation instead of repeating already confirmed ones. A crash between a
+successful Telegram call and the cursor update can repeat that operation; the
+package does not promise exactly-once delivery. A crash can also happen after
+delivery but before `delivery_finished_at` is written, causing a full resume
+from the cursor (already-completed operations before the cursor are skipped).
+
+For the database backend, attachments and the serialized result are written in
+one transaction. Django Storage operations are not part of a database
+transaction: files are written first, database rows are committed second, and
+files created before a failed database commit are compensated (deleted). If
+compensation itself fails, or a process crashes between the storage write and
+the database commit/compensation, an orphan file can remain. There is no
+periodic orphan-file cleanup task; reconcile storage separately if required.
+Deleting a `Job` deletes attachment rows through `CASCADE`; physical Storage
+files are deleted after the database deletion transaction commits. A storage
+alias change after files were written can make those old files unreachable for
+later deletion, because the historical alias is not stored on the attachment.
+
+Attachments are not deleted automatically after successful delivery; they
+follow the normal `Job` lifecycle (including any project-specific cleanup).
 
 ## Webhook vs polling
 
@@ -263,6 +421,8 @@ as `processing_error` inside the same error-handling block as worker failures.
 | `Q2_PROCESSING_STALE_JOB_SECONDS` | yes | — | Age after which a claimed-but-unfinished Job is reset for retry. |
 | `Q2_DELIVERY_STALE_JOB_SECONDS` | yes | — | Age after which a claimed-but-unfinished delivery is reset for retry. |
 | `TELEGRAM_ACK_REACTION` | yes | — | Emoji acknowledgement; `""` disables it. |
+| `TELEGRAM_ATTACHMENT_STORAGE_BACKEND` | no | `database` | Attachment write backend: `database` or `storage`. |
+| `TELEGRAM_ATTACHMENT_STORAGE` | no | `default` | Django `STORAGES` alias used when the attachment backend is `storage`. |
 | `BASE_URL` | no | `""` | Public base URL for webhook registration (empty ⇒ polling only). |
 | `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` | no | `10` | Window for grouping consecutive chat messages into one `Job`. |
 
@@ -279,14 +439,24 @@ events instead of extracted prompt text.
   `aiogram.types.Update` payloads.
 - `IntakeBuffer.text` is replaced by `IntakeBuffer.updates`, an equivalent
   ordered JSON list.
-- `Worker.process()` now receives `bot_id` and `updates: list[Update]` instead
-  of `raw_input: str`.
+- `Job.raw_output` is now a `JSONField` containing serialized
+  `TelegramMethod` payloads; `[]` means a successful result with no operations.
+- `Job.delivery_cursor` tracks the next outgoing operation.
+- `JobAttachment` stores `BufferedInputFile` bytes either in the database or in
+  Django Storage.
+- `Worker.process()` now receives `bot_id` and `updates: list[Update]` and
+  returns `tuple[list[TelegramMethod] | None, str | None]` instead of
+  `(raw_output: str | None, error: str | None)`.
+- `documents.py` and automatic HTML/Markdown/plain-text response formatting are
+  removed. The worker decides which methods to return.
 
-Existing text rows cannot be converted into aiogram updates without inventing
-events that Telegram never sent. Migration `0004_aiogram_update_payloads`
-therefore **aborts** when `telegram_job` or `telegram_intakebuffer` contains any
-rows. It never drops legacy data silently and never fabricates `Update`
-objects.
+Existing text rows cannot be converted into aiogram updates or methods without
+inventing events that Telegram never sent. Migration
+`0004_aiogram_update_payloads` **aborts** when `telegram_job` or
+`telegram_intakebuffer` contains any rows. Migration
+`0005_job_attachments_and_method_output` additionally refuses to convert a
+non-null legacy `Job.raw_output`; it never drops legacy data silently and never
+fabricates `Update` or `TelegramMethod` objects.
 
 Recommended upgrade order:
 
@@ -298,12 +468,15 @@ Recommended upgrade order:
    `telegram_update_receipt` are not affected and may be left in place.
 4. Deploy the 2.0 code.
 5. Run `python manage.py migrate`.
-6. Update each worker to the `process(*, bot_id, updates)` signature.
+6. Update each worker to the `process(*, bot_id, updates) -> (methods, error)`
+   signature.
 7. Restart `qcluster`.
 
 If you prefer a clean cutover and do not need historical pipeline rows, step 3
 can be a plain `DELETE` after the backup. If you need an audit trail, keep the
 exported legacy rows outside the pipeline tables; 2.0 does not read them.
+Attachments created by 2.0 follow the `Job` lifecycle and are not removed by
+the migration.
 
 ## Development
 

@@ -9,13 +9,15 @@ from __future__ import annotations
 import abc
 import logging
 from datetime import timedelta
+from typing import Any
 
+from aiogram.methods.base import TelegramMethod
 from aiogram.types import Update
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from ..common.sanitize import sanitize_error
+from . import outputs
 from .models import Job
 
 logger = logging.getLogger(__name__)
@@ -51,7 +53,7 @@ class Worker(abc.ABC):
 
         try:
             updates = [Update.model_validate(payload) for payload in job.raw_input]
-            raw_output, error = self.process(bot_id=job.bot_id, updates=updates)
+            methods, error = self.process(bot_id=job.bot_id, updates=updates)
         except Exception as exc:
             logger.error(
                 "Worker %s: job %d failed",
@@ -59,9 +61,9 @@ class Worker(abc.ABC):
                 job.pk,
                 exc_info=settings.DEBUG,
             )
-            self._save_result(job, None, str(exc))
+            outputs.store_error(job, str(exc))
             raise
-        self._save_result(job, raw_output, error)
+        self._save_result(job, methods, error)
 
     def _get_job(self, job_pk: int | None) -> Job | None:
         """Return the next Job to process, or ``None``."""
@@ -106,39 +108,39 @@ class Worker(abc.ABC):
             stale_cutoff
         ).update(processing_started_at=None, updated_at=timezone.now())
 
-    def _save_result(self, job: Job, raw_output: str | None, error: str | None) -> None:
+    def _save_result(
+        self,
+        job: Job,
+        methods: list[TelegramMethod[Any]] | None,
+        error: str | None,
+    ) -> None:
         """Persist the processing outcome on *job*."""
         if error is not None:
-            job.processing_error = sanitize_error(error)
-            job.processing_finished_at = timezone.now()
-            job.save(
-                update_fields=[
-                    "processing_error",
-                    "processing_finished_at",
-                    "updated_at",
-                ]
-            )
+            outputs.store_error(job, error)
             return
 
-        if (
-            raw_output is not None
-        ):  # pragma: no branch — both-None blocked by db constraint
-            logger.info(
-                "Worker %s: job %d completed (%d chars)",
+        if methods is None:
+            message = "process() returned None without an error"
+            outputs.store_error(job, message)
+            raise ValueError(message)
+
+        try:
+            outputs.store_result(job, methods)
+        except Exception as exc:
+            logger.error(
+                "Worker %s: job %d result serialization failed",
                 type(self).__name__,
                 job.pk,
-                len(raw_output),
+                exc_info=settings.DEBUG,
             )
+            outputs.store_error(job, str(exc))
+            raise
 
-        job.raw_output = raw_output
-        job.processing_finished_at = timezone.now()
-        job.save(
-            update_fields=[
-                "raw_output",
-                "processing_error",
-                "processing_finished_at",
-                "updated_at",
-            ]
+        logger.info(
+            "Worker %s: job %d completed (%d operation(s))",
+            type(self).__name__,
+            job.pk,
+            len(methods),
         )
 
     @abc.abstractmethod
@@ -147,8 +149,8 @@ class Worker(abc.ABC):
         *,
         bot_id: int,
         updates: list[Update],
-    ) -> tuple[str | None, str | None]:
-        """Business logic — return ``(raw_output, error)``.
+    ) -> tuple[list[TelegramMethod[Any]] | None, str | None]:
+        """Business logic — return ``(methods, error)``.
 
         Subclasses receive the minimum required data (``bot_id`` and the
         restored aiogram updates) rather than the full ``Job`` model, keeping
@@ -156,7 +158,9 @@ class Worker(abc.ABC):
         JSON payloads before this method is called, inside the same error
         handling block that persists processing failures.
 
-        Return ``(result, None)`` on success.
-        Return ``(None, error_message)`` on handled error (no re-raise).
-        Raise an exception on unexpected failure (re-raised by :meth:`run`).
+        Return ``([], None)`` for a successful result with no outgoing
+        operations. Return ``([method, ...], None)`` for a successful result
+        with native aiogram methods. Return ``(None, error_message)`` on a
+        handled error (no re-raise). Raise an exception on unexpected failure
+        (re-raised by :meth:`run`).
         """
