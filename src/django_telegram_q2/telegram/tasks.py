@@ -2,6 +2,7 @@
 
 import logging
 from datetime import datetime, timedelta
+from typing import Any
 
 from aiogram import Bot as TelegramBot
 from aiogram.exceptions import TelegramAPIError, TelegramConflictError
@@ -145,23 +146,48 @@ def fetch_bot_usernames(bot: Bot) -> list[str]:
     return list(usernames)
 
 
+def _update_bot_state(bot: Bot, token: str, **fields: Any) -> bool:
+    """Write Bot state only while the token it was derived from is current.
+
+    Every state written after a Telegram API call belongs to the token used for
+    that call. Conditioning the write on the same token keeps a result that
+    arrives after a token change from being recorded as state of the new token.
+    The write takes no lock while the network call runs; a token change either
+    commits before this statement, and the filter then matches no row, or after
+    it, and the new token owns the row from then on.
+    """
+    return bool(
+        Bot.objects.filter(pk=bot.pk, telegram_api_token=token).update(
+            updated_at=timezone.now(),
+            **fields,
+        )
+    )
+
+
 def refresh_bot_identity(bot: Bot) -> bool:
     """Fetch and store the bot's usernames; return whether they are known.
 
     A failed ``getMe`` keeps the previously stored identity, so a temporary API
     error never disables intake for an already identified bot. A bot without a
     verified identity accepts no events at all.
+
+    The fetched identity is stored only if the token that produced it is still
+    current: a token change during ``getMe`` invalidates the old identity, and
+    the old usernames must not become the identity of the new token.
     """
+    token = bot.telegram_api_token
     try:
         usernames = fetch_bot_usernames(bot)
     except Exception as exc:
         logger.warning("Bot %s: getMe failed: %s", bot.id, exc, exc_info=settings.DEBUG)
         return bool(bot.telegram_usernames)
 
-    Bot.objects.filter(pk=bot.pk).update(
-        telegram_usernames=usernames,
-        updated_at=timezone.now(),
-    )
+    if not _update_bot_state(bot, token, telegram_usernames=usernames):
+        logger.info(
+            "Bot %s: token changed during getMe, discarding the old identity",
+            bot.id,
+        )
+        return False
     bot.telegram_usernames = usernames
     if not usernames:
         logger.warning("Bot %s: getMe returned no username", bot.id)
@@ -169,7 +195,15 @@ def refresh_bot_identity(bot: Bot) -> bool:
 
 
 def _manage_webhook_for_bot(bot: Bot) -> bool:
-    """Check webhook health and register / heal / fallback. Returns True if healthy."""
+    """Check webhook health and register / heal / fallback. Returns True if healthy.
+
+    Every Telegram call and every state write is bound to the token captured
+    when the cycle started. A token change during a call therefore never
+    records webhook state that belongs to the previous token, and no Bot lock is
+    held while the HTTP request runs.
+    """
+    token = bot.telegram_api_token
+
     # Respect cooldown - skip API calls entirely if recently fell back.
     if bot.webhook_disabled_at:
         elapsed = (timezone.now() - bot.webhook_disabled_at).total_seconds()
@@ -178,7 +212,7 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
 
     try:
         info = run_bot(
-            bot.telegram_api_token,
+            token,
             lambda telegram_bot: telegram_bot.get_webhook_info(),
         )
     except TelegramAPIError:
@@ -202,7 +236,9 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
 
     if is_healthy:
         if not bot.webhook_enabled_at or bot.webhook_disabled_at:
-            Bot.objects.filter(pk=bot.pk).update(
+            return _update_bot_state(
+                bot,
+                token,
                 webhook_enabled_at=timezone.now(),
                 webhook_disabled_at=None,
             )
@@ -212,7 +248,7 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
     if current_url != expected_url or last_error or not allowed:
         try:
             run_bot(
-                bot.telegram_api_token,
+                token,
                 lambda telegram_bot: telegram_bot.set_webhook(
                     url=expected_url,
                     secret_token=bot.webhook_secret,
@@ -220,30 +256,30 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
                     allowed_updates=list(ALLOWED_UPDATES),
                 ),
             )
-            Bot.objects.filter(pk=bot.pk).update(
-                webhook_enabled_at=timezone.now(),
-                webhook_disabled_at=None,
-            )
-            return True
         except TelegramAPIError:
             logger.warning(
                 "Bot %s: failed to register webhook, falling back to polling",
                 bot.id,
             )
+        else:
+            return _update_bot_state(
+                bot,
+                token,
+                webhook_enabled_at=timezone.now(),
+                webhook_disabled_at=None,
+            )
 
     # Fall back to polling
     try:
         run_bot(
-            bot.telegram_api_token,
+            token,
             lambda telegram_bot: telegram_bot.delete_webhook(
                 drop_pending_updates=False,
             ),
         )
     except TelegramAPIError:
         pass
-    Bot.objects.filter(pk=bot.pk).update(
-        webhook_disabled_at=timezone.now(),
-    )
+    _update_bot_state(bot, token, webhook_disabled_at=timezone.now())
     return False
 
 
@@ -344,9 +380,10 @@ def telegram_setup() -> None:
         # Done here rather than on Bot.save to avoid adding Telegram API calls
         # to the admin save flow. The periodic setup cycle handles it naturally.
         for bot in Bot.objects.filter(enabled=False, webhook_enabled_at__isnull=False):
+            token = bot.telegram_api_token
             try:
                 run_bot(
-                    bot.telegram_api_token,
+                    token,
                     lambda telegram_bot: telegram_bot.delete_webhook(
                         drop_pending_updates=False,
                     ),
@@ -354,7 +391,7 @@ def telegram_setup() -> None:
             except Exception:
                 logger.warning("Bot %s: failed to delete webhook", bot.id)
                 continue
-            Bot.objects.filter(pk=bot.pk).update(webhook_enabled_at=None)
+            _update_bot_state(bot, token, webhook_enabled_at=None)
 
         for bot in Bot.objects.filter(enabled=True):
             try:
