@@ -23,7 +23,7 @@ class SignalOrchestrationTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hello",
+            raw_input=[],
         )
         self.assertEqual(mock_async_task.call_count, 2)
         mock_async_task.assert_any_call(
@@ -42,7 +42,7 @@ class SignalOrchestrationTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hello",
+            raw_input=[],
         )
         mock_async_task.reset_mock()
 
@@ -70,7 +70,7 @@ class SignalOrchestrationTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hello",
+            raw_input=[],
         )
         mock_async_task.reset_mock()
 

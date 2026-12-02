@@ -20,20 +20,20 @@ class JobSelectionPredicatesTests(TestCase):
         cls.pending = Job.objects.create(
             bot=bot,
             reply_target="1",
-            raw_input="hi",
+            raw_input=[],
         )
 
         cls.in_progress = Job.objects.create(
             bot=bot,
             reply_target="2",
-            raw_input="hi2",
+            raw_input=[],
             processing_started_at=now,
         )
 
         cls.completed = Job.objects.create(
             bot=bot,
             reply_target="3",
-            raw_input="hi3",
+            raw_input=[],
             raw_output="some response",
             processing_started_at=now,
             processing_finished_at=now,
@@ -42,7 +42,7 @@ class JobSelectionPredicatesTests(TestCase):
         cls.failed = Job.objects.create(
             bot=bot,
             reply_target="4",
-            raw_input="hi4",
+            raw_input=[],
             processing_started_at=now,
             processing_finished_at=now,
             processing_error="something went wrong",
@@ -77,18 +77,18 @@ class DerivedJobStatesTests(TestCase):
         cls.pending = Job.objects.create(
             bot=bot,
             reply_target="1",
-            raw_input="hi",
+            raw_input=[],
         )
         cls.processing = Job.objects.create(
             bot=bot,
             reply_target="2",
-            raw_input="hi2",
+            raw_input=[],
             processing_started_at=now,
         )
         cls.done = Job.objects.create(
             bot=bot,
             reply_target="3",
-            raw_input="hi3",
+            raw_input=[],
             processing_started_at=now,
             processing_finished_at=now,
             raw_output="resp",
@@ -96,7 +96,7 @@ class DerivedJobStatesTests(TestCase):
         cls.failed = Job.objects.create(
             bot=bot,
             reply_target="4",
-            raw_input="hi4",
+            raw_input=[],
             processing_started_at=now,
             processing_finished_at=now,
             processing_error="fail",

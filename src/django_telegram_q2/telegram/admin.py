@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 from django.conf import settings
@@ -119,7 +120,7 @@ class JobAdmin(admin.ModelAdmin):
         "updated_at",
     )
     list_select_related = ["bot"]
-    search_fields = ["raw_input", "processing_error", "delivery_error"]
+    search_fields = ["processing_error", "delivery_error"]
     list_filter = (
         "created_at",
         "processing_started_at",
@@ -175,7 +176,9 @@ class JobAdmin(admin.ModelAdmin):
 
     @admin.display(ordering="raw_input")
     def raw_input_preview(self, obj: Job) -> str:
-        return preview_text(obj.raw_input)
+        if not obj.raw_input:
+            return ""
+        return preview_text(json.dumps(obj.raw_input, ensure_ascii=False))
 
     @admin.display(ordering="raw_output")
     def raw_output_preview(self, obj: Job) -> str:

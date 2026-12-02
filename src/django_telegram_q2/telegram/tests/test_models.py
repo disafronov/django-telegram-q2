@@ -1,7 +1,9 @@
+from aiogram.types import Update
+from aiogram.utils.serialization import deserialize_telegram_object_to_python
 from django.db import IntegrityError, transaction
 from django.test import TestCase
 
-from ..models import Bot, Job, generate_webhook_secret
+from ..models import Bot, IntakeBuffer, Job, generate_webhook_secret
 
 
 class BotModelTests(TestCase):
@@ -52,7 +54,60 @@ class JobModelTests(TestCase):
             Job.objects.create(
                 bot=bot,
                 reply_target="1",
-                raw_input="hi",
+                raw_input=[],
                 raw_output="done",
                 processing_finished_at="2024-01-01 00:00:00+00",
             )
+
+
+class JsonInputStorageTests(TestCase):
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="json-bot",
+            telegram_api_token="telegram-token",
+        )
+        raw = {
+            "update_id": 100,
+            "message": {
+                "message_id": 7,
+                "date": 1700000000,
+                "chat": {"id": 42, "type": "private"},
+                "from": {"id": 7, "is_bot": False, "first_name": "Alice"},
+                "text": "hello ✅",
+            },
+        }
+        self.update = Update.model_validate(raw)
+        self.payload = deserialize_telegram_object_to_python(
+            self.update,
+            include_api_method_name=False,
+        )
+
+    def test_job_raw_input_roundtrips_through_jsonfield(self):
+        job = Job.objects.create(
+            bot=self.bot,
+            reply_target="42",
+            raw_input=[self.payload],
+        )
+
+        job.refresh_from_db()
+
+        restored = [Update.model_validate(item) for item in job.raw_input]
+        self.assertEqual(restored, [self.update])
+        self.assertEqual(restored[0].message.from_user.first_name, "Alice")
+
+    def test_intake_buffer_updates_roundtrip_through_jsonfield(self):
+        from django.utils import timezone
+
+        buffer = IntakeBuffer.objects.create(
+            bot=self.bot,
+            chat_id="42",
+            updates=[self.payload],
+            last_message_ts=1700000000,
+            last_received_at=timezone.now(),
+        )
+
+        buffer.refresh_from_db()
+
+        restored = [Update.model_validate(item) for item in buffer.updates]
+        self.assertEqual(restored, [self.update])
+        self.assertEqual(buffer.message_count, 1)

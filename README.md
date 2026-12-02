@@ -1,20 +1,20 @@
 # django-telegram-q2
 
 A reusable Django app that turns a Telegram bot into a durable, queue-backed
-pipeline: inbound messages are buffered, turned into `Job` records, processed by
+pipeline: inbound events are buffered, turned into `Job` records, processed by
 a worker you supply, and the result is delivered back to the chat — all driven by
 [django-q2](https://github.com/django-q2/django-q2) task scheduling.
 
 ```text
-Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounce)
+Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced Update list)
                                                    │
                                                    ▼
-                                                Job ──► processing worker (your code)
-                                                   │                 │
-                                                   │                 ▼
-                                                   │            raw_output / error
-                                                   ▼                 │
-                                          telegram_deliver ◄────────┘
+                                     Job (JSON Update list) ──► processing worker (your code)
+                                                                        │
+                                                                        ▼
+                                                                 raw_output / error
+                                                                        │
+                                              telegram_deliver ◄────────┘
                                                    │
                                                    ▼
                                               Telegram
@@ -26,15 +26,19 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounce)
   explicit `processing_*` / `delivery_*` timestamps and database-level
   check constraints, so a crashed worker or dropped task is safe to retry.
   Delivery retries may produce duplicates after an ambiguous interruption.
+- **Native aiogram events.** `Job.raw_input` and `IntakeBuffer.updates` store
+  the original Telegram updates as JSON payloads produced by aiogram's own
+  serializer. No custom event classes or extracted-text fallbacks are used.
 - **Idempotent intake.** Durable per-bot update receipts deduplicate Telegram
   retries across both webhook and polling transport paths before buffering.
 - **Webhook *and* long-polling ingest.** `telegram_setup` heals/registers the
   webhook and transparently falls back to polling when Telegram reports errors
   or the public `BASE_URL` is unavailable. The two never race (a `409` from
   Telegram is tolerated).
-- **Message debouncing.** Consecutive messages in the same chat within
-  `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` are concatenated into a single `Job`, so a
-  multi-line thought is processed as one unit.
+- **Event debouncing.** Consecutive messages in the same chat within
+  `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` are grouped into a single `Job` as an
+  ordered list of unmodified aiogram `Update` objects, so a multi-line thought
+  is processed as one unit without losing event data.
 - **Encrypted secrets at rest.** Bot API tokens and webhook secrets are stored
   with deterministic AES-SIV encryption (`FIELD_ENCRYPTION_KEY`), while still
   allowing exact-match lookups.
@@ -138,8 +142,8 @@ for the package models.
 | --- | --- |
 | `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
-| `Job` | One pipeline execution: `raw_input` → (`raw_output` \| `processing_error`) → delivery state. Carries DB-level check constraints and partial indexes for queue queries. |
-| `IntakeBuffer` | Mutable accumulator of consecutive chat messages before a `Job` is created; one open buffer per `bot`+`chat`. |
+| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → (`raw_output` \| `processing_error`) → delivery state. Carries DB-level check constraints and partial indexes for queue queries. |
+| `IntakeBuffer` | Mutable accumulator of consecutive chat events before a `Job` is created; one open buffer per `bot`+`chat`. Its `updates` field holds the ordered JSON payload list. |
 
 `Job.objects` is a `JobQuerySet` with `ready_for_processing()`,
 `stale_processing(cutoff)`, `ready_for_delivery()` and `stale_delivery(cutoff)`
@@ -150,12 +154,15 @@ for queue queries.
 1. **Intake.** Either the `/webhook/` view (when a webhook is registered) or
    `telegram_ingest` (long-polling) calls `accept_telegram_update`. It atomically
    records `(bot, update_id)` and ignores an update already accepted through
-   either transport. New messages pass to the debounce buffer: messages within
-   `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` of the last one are appended to the open
-   `IntakeBuffer`; otherwise the buffer is flushed into a `Job` first.
+   either transport. Supported plain-text messages pass to the debounce buffer:
+   events within `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` of the last one are appended
+   to the open `IntakeBuffer`; otherwise the buffer is flushed into a `Job`
+   first. The stored payload is the original update unchanged; grouping only
+   appends it in arrival order.
 2. **Processing.** A `post_save` signal on the new `Job` enqueues
-   `Q2_PROCESSING_FUNC(job_pk)`. Your worker runs `process()`, stores the result
-   on the `Job`, and a second signal enqueues `telegram_deliver`.
+   `Q2_PROCESSING_FUNC(job_pk)`. `Worker.run` restores the stored payloads into
+   native `aiogram.types.Update` objects, calls your `process()`, stores the
+   result on the `Job`, and a second signal enqueues `telegram_deliver`.
 3. **Delivery.** `telegram_deliver` sends `raw_output` back to the chat as a
    text document (format auto-detected as HTML/Markdown/plain text), or the
    `processing_error` as a plain message. On failure it records `delivery_error`,
@@ -172,17 +179,24 @@ edit is reverted, any delete is recreated) via `pre_save`/`post_delete`
 handlers.
 
 Telegram Bot API calls and update deserialization are delegated to
-[aiogram](https://github.com/aiogram/aiogram). Each synchronous Q2 task opens a
-short-lived event loop and a dedicated aiogram `Bot` session, then closes the
-session before returning — no dispatcher, background process, or persistent
-event loop is started.
+[aiogram](https://github.com/aiogram/aiogram). Stored event payloads are
+produced by aiogram's JSON-compatible object dumper and restored with
+`Update.model_validate`, so field aliases, nested objects, enums, and Telegram
+timestamps stay SDK-native. Each synchronous Q2 task opens a short-lived event
+loop and a dedicated aiogram `Bot` session, then closes the session before
+returning — no dispatcher, background process, or persistent event loop is
+started.
 
 ## Implementing a worker
 
-Subclass `django_telegram_q2.telegram.worker.Worker` and implement `process()`:
+Subclass `django_telegram_q2.telegram.worker.Worker` and implement `process()`.
+The worker receives `bot_id` and the restored, ordered `aiogram.types.Update`
+objects — never ORM models or Telegram `Bot` instances:
 
 ```python
 # myproject/workers.py
+from aiogram.types import Update
+
 from django_telegram_q2.telegram.worker import Worker
 
 
@@ -192,11 +206,21 @@ class EchoWorker(Worker):
     poll_select_related: tuple[str, ...] = ()
     pk_select_related: tuple[str, ...] = ()
 
-    def process(self, *, bot_id: int, raw_input: str) -> tuple[str | None, str | None]:
+    def process(
+        self,
+        *,
+        bot_id: int,
+        updates: list[Update],
+    ) -> tuple[str | None, str | None]:
+        texts = [
+            update.message.text
+            for update in updates
+            if update.message is not None and update.message.text is not None
+        ]
         # Return (result, None) on success,
         # return (None, "error message") on a handled error (no re-raise),
         # or raise on an unexpected failure (re-raised by run()).
-        return f"You said: {raw_input}", None
+        return "\n".join(texts), None
 
 
 def process_job(job_pk: int) -> None:
@@ -209,7 +233,9 @@ Q2_PROCESSING_FUNC = "myproject.workers.process_job"
 ```
 
 `Worker.run` handles Job selection, locking (`skip_locked`), transaction
-management, stale-Job reset, and persisting the outcome.
+management, stale-Job reset, deserializing `raw_input` into `Update` objects,
+and persisting the outcome. A deserialization failure is recorded on the `Job`
+as `processing_error` inside the same error-handling block as worker failures.
 
 ## Webhook vs polling
 
@@ -243,6 +269,40 @@ management, stale-Job reset, and persisting the outcome.
 | Env var | Required | Description |
 | --- | --- | --- |
 | `FIELD_ENCRYPTION_KEY` | yes | 32/48/64-byte key (64/96/128 hex chars), hex-encoded, for AES-SIV field encryption. |
+
+## Upgrading to 2.0
+
+Version 2.0 is a breaking release: the input contract now uses native aiogram
+events instead of extracted prompt text.
+
+- `Job.raw_input` is a `JSONField` containing a list of serialized
+  `aiogram.types.Update` payloads.
+- `IntakeBuffer.text` is replaced by `IntakeBuffer.updates`, an equivalent
+  ordered JSON list.
+- `Worker.process()` now receives `bot_id` and `updates: list[Update]` instead
+  of `raw_input: str`.
+
+Existing text rows cannot be converted into aiogram updates without inventing
+events that Telegram never sent. Migration `0004_aiogram_update_payloads`
+therefore **aborts** when `telegram_job` or `telegram_intakebuffer` contains any
+rows. It never drops legacy data silently and never fabricates `Update`
+objects.
+
+Recommended upgrade order:
+
+1. Stop `qcluster` (or disable the Q2 schedules) so no new rows are written.
+2. Back up the database.
+3. Export or archive any `telegram_job` / `telegram_intakebuffer` rows you need
+   to retain, then delete those rows. `telegram_bot` and
+   `telegram_update_receipt` are not affected and may be left in place.
+4. Deploy the 2.0 code.
+5. Run `python manage.py migrate`.
+6. Update each worker to the `process(*, bot_id, updates)` signature.
+7. Restart `qcluster`.
+
+If you prefer a clean cutover and do not need historical pipeline rows, step 3
+can be a plain `DELETE` after the backup. If you need an audit trail, keep the
+exported legacy rows outside the pipeline tables; 2.0 does not read them.
 
 ## Development
 
