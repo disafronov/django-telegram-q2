@@ -3,7 +3,7 @@
 from aiogram.types import Update
 from django.test import SimpleTestCase
 
-from ..updates import extract_prompt
+from ..updates import extract_message
 
 
 def make_update(
@@ -25,41 +25,40 @@ def make_update(
     return Update.model_validate({"update_id": update_id, "message": message})
 
 
-class ExtractPromptTests(SimpleTestCase):
-    def test_returns_message_and_stripped_text(self):
+class ExtractMessageTests(SimpleTestCase):
+    def test_returns_message_for_plain_text(self):
         update = make_update(text="  hello  ")
 
-        result = extract_prompt(update)
+        message = extract_message(update)
 
-        self.assertIsNotNone(result)
-        assert result is not None
-        message, text = result
+        self.assertIsNotNone(message)
+        assert message is not None
         self.assertEqual(message.message_id, 7)
         self.assertEqual(message.chat.id, 42)
-        self.assertEqual(text, "hello")
+        self.assertEqual(message.text, "  hello  ")
 
     def test_ignores_update_without_message(self):
         update = Update(update_id=1)
 
-        self.assertIsNone(extract_prompt(update))
+        self.assertIsNone(extract_message(update))
 
     def test_ignores_message_without_text(self):
         update = make_update()
 
-        self.assertIsNone(extract_prompt(update))
+        self.assertIsNone(extract_message(update))
 
     def test_ignores_blank_text(self):
         update = make_update(text="   ")
 
-        self.assertIsNone(extract_prompt(update))
+        self.assertIsNone(extract_message(update))
 
     def test_ignores_command_message(self):
         update = make_update(text="/start")
 
-        self.assertIsNone(extract_prompt(update))
+        self.assertIsNone(extract_message(update))
 
     def test_ignores_non_message_update(self):
         edited_message = make_update(text="hello").message
         update = Update(update_id=1, edited_message=edited_message)
 
-        self.assertIsNone(extract_prompt(update))
+        self.assertIsNone(extract_message(update))

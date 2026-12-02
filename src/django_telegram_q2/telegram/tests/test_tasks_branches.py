@@ -9,6 +9,7 @@ from aiogram.exceptions import (
 )
 from aiogram.methods import GetUpdates, SetMessageReaction
 from aiogram.types import Update, WebhookInfo
+from aiogram.utils.serialization import deserialize_telegram_object_to_python
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -37,6 +38,24 @@ def make_update(
     if text is not None:
         message["text"] = text
     return Update.model_validate({"update_id": update_id, "message": message})
+
+
+def update_payload(update: Update) -> dict:
+    """Serialize an update the same way the intake layer stores it."""
+    return deserialize_telegram_object_to_python(
+        update,
+        include_api_method_name=False,
+    )
+
+
+def restored_updates(payloads: list[dict]) -> list[Update]:
+    """Restore native updates from stored JSON payloads."""
+    return [Update.model_validate(payload) for payload in payloads]
+
+
+def message_texts(payloads: list[dict]) -> list[str]:
+    """Return the message texts from stored payloads, in order."""
+    return [update.message.text for update in restored_updates(payloads)]
 
 
 def make_webhook_info(
@@ -152,9 +171,8 @@ class PipelineTaskBranchTests(TestCase):
 
         self.bot.refresh_from_db()
         self.assertEqual(self.bot.telegram_update_offset, 14)
-        self.assertEqual(
-            list(IntakeBuffer.objects.values_list("text", flat=True)), ["hello"]
-        )
+        buffer = IntakeBuffer.objects.get()
+        self.assertEqual(message_texts(buffer.updates), ["hello"])
         self.assertFalse(Job.objects.exists())
 
     @patch("django_telegram_q2.telegram.tasks.logger")
@@ -164,7 +182,7 @@ class PipelineTaskBranchTests(TestCase):
 
         telegram_ingest()
 
-        self.assertTrue(IntakeBuffer.objects.filter(text="hello").exists())
+        self.assertEqual(message_texts(IntakeBuffer.objects.get().updates), ["hello"])
         self.assertFalse(Job.objects.exists())
         self.bot.refresh_from_db()
         self.assertEqual(self.bot.telegram_update_offset, 12)
@@ -178,7 +196,7 @@ class PipelineTaskBranchTests(TestCase):
         telegram_ingest()
 
         buffer = IntakeBuffer.objects.get()
-        self.assertEqual(buffer.text, "hello")
+        self.assertEqual(message_texts(buffer.updates), ["hello"])
         self.assertEqual(buffer.message_count, 1)
         self.assertEqual(TelegramUpdateReceipt.objects.count(), 1)
         self.bot.refresh_from_db()
@@ -560,7 +578,7 @@ class TelegramAckTests(TestCase):
             bot=self.bot,
             reply_target="123",
             reply_to_message_id=456,
-            raw_input="hello",
+            raw_input=[],
         )
 
         telegram_ack(job.pk)
@@ -585,7 +603,7 @@ class TelegramAckTests(TestCase):
             bot=self.bot,
             reply_target="123",
             reply_to_message_id=789,
-            raw_input="hello",
+            raw_input=[],
         )
         mock_reaction.side_effect = TelegramAPIError(
             SetMessageReaction(chat_id="123", message_id=789),
@@ -602,7 +620,7 @@ class TelegramAckTests(TestCase):
             bot=self.bot,
             reply_target="123",
             reply_to_message_id=456,
-            raw_input="hello",
+            raw_input=[],
         )
         telegram_ack(job.pk)
 
@@ -611,7 +629,7 @@ class TelegramAckTests(TestCase):
         job = Job.objects.create(
             bot=self.bot,
             reply_target="123",
-            raw_input="hello",
+            raw_input=[],
         )
         telegram_ack(job.pk)
         mock_reaction.assert_not_awaited()
@@ -631,7 +649,7 @@ class IntakeFlushTests(TestCase):
             bot=self.bot,
             chat_id="123",
             reply_to_message_id=99,
-            text="hello world",
+            updates=[update_payload(make_update(1, text="hello world"))],
             last_message_ts=1700000000,
             last_received_at=old,
         )
@@ -646,14 +664,14 @@ class IntakeFlushTests(TestCase):
         self.assertEqual(job.bot, self.bot)
         self.assertEqual(job.reply_target, "123")
         self.assertEqual(job.reply_to_message_id, 99)
-        self.assertEqual(job.raw_input, "hello world")
+        self.assertEqual(message_texts(job.raw_input), ["hello world"])
 
     def test_flush_skips_fresh_buffer(self):
         now = timezone.now()
         IntakeBuffer.objects.create(
             bot=self.bot,
             chat_id="123",
-            text="fresh",
+            updates=[update_payload(make_update(1, text="fresh"))],
             last_message_ts=1700000000,
             last_received_at=now,
         )
@@ -672,7 +690,7 @@ class IntakeFlushTests(TestCase):
         buffer = IntakeBuffer.objects.create(
             bot=self.bot,
             chat_id="123",
-            text="done",
+            updates=[update_payload(make_update(1, text="done"))],
             last_message_ts=1700000000,
             last_received_at=old,
             flushed_at=timezone.now(),
@@ -691,7 +709,7 @@ class IntakeFlushTests(TestCase):
         IntakeBuffer.objects.create(
             bot=self.bot,
             chat_id="123",
-            text="claimed",
+            updates=[update_payload(make_update(1, text="claimed"))],
             last_message_ts=1700000000,
             last_received_at=old,
         )
@@ -712,7 +730,7 @@ class IntakeFlushTests(TestCase):
             bot=self.bot,
             chat_id="123",
             reply_to_message_id=7,
-            text="ripe",
+            updates=[update_payload(make_update(1, text="ripe"))],
             last_message_ts=1700000000,
             last_received_at=old,
         )
@@ -724,13 +742,13 @@ class IntakeFlushTests(TestCase):
         buffer.refresh_from_db()
         self.assertIsNotNone(buffer.flushed_at)
         job = Job.objects.get()
-        self.assertEqual(job.raw_input, "ripe")
+        self.assertEqual(message_texts(job.raw_input), ["ripe"])
 
     def test_flush_due_buffer_skips_fresh_buffer(self):
         buffer = IntakeBuffer.objects.create(
             bot=self.bot,
             chat_id="123",
-            text="fresh",
+            updates=[update_payload(make_update(1, text="fresh"))],
             last_message_ts=1700000000,
             last_received_at=timezone.now(),
         )
@@ -747,7 +765,7 @@ class IntakeFlushTests(TestCase):
         buffer = IntakeBuffer.objects.create(
             bot=self.bot,
             chat_id="123",
-            text="done",
+            updates=[update_payload(make_update(1, text="done"))],
             last_message_ts=1700000000,
             last_received_at=timezone.now() - timedelta(seconds=60),
             flushed_at=timezone.now(),

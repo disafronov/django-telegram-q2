@@ -10,6 +10,7 @@ import abc
 import logging
 from datetime import timedelta
 
+from aiogram.types import Update
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -49,7 +50,8 @@ class Worker(abc.ABC):
             job.save(update_fields=["processing_started_at", "updated_at"])
 
         try:
-            raw_output, error = self.process(bot_id=job.bot_id, raw_input=job.raw_input)
+            updates = [Update.model_validate(payload) for payload in job.raw_input]
+            raw_output, error = self.process(bot_id=job.bot_id, updates=updates)
         except Exception as exc:
             logger.error(
                 "Worker %s: job %d failed",
@@ -140,11 +142,19 @@ class Worker(abc.ABC):
         )
 
     @abc.abstractmethod
-    def process(self, *, bot_id: int, raw_input: str) -> tuple[str | None, str | None]:
+    def process(
+        self,
+        *,
+        bot_id: int,
+        updates: list[Update],
+    ) -> tuple[str | None, str | None]:
         """Business logic — return ``(raw_output, error)``.
 
-        Subclasses receive the minimum required data (``bot_id``, ``raw_input``)
-        rather than the full ``Job`` model, keeping the package boundary clean.
+        Subclasses receive the minimum required data (``bot_id`` and the
+        restored aiogram updates) rather than the full ``Job`` model, keeping
+        the package boundary clean. Updates are deserialized from the stored
+        JSON payloads before this method is called, inside the same error
+        handling block that persists processing failures.
 
         Return ``(result, None)`` on success.
         Return ``(None, error_message)`` on handled error (no re-raise).

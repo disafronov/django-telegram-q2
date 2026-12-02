@@ -10,17 +10,24 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 from typing import Any, Iterator
 from unittest.mock import patch
 
 from aiogram.exceptions import TelegramServerError
+from aiogram.types import Update
 from django.test import SimpleTestCase, TestCase, override_settings
 
 from ..models import Bot, IntakeBuffer, Job
 from ..sdk import run_bot
-from ..tasks import telegram_ack, telegram_deliver, telegram_ingest, telegram_setup
+from ..tasks import (
+    telegram_ack,
+    telegram_deliver,
+    telegram_flush_intake_buffers,
+    telegram_ingest,
+    telegram_setup,
+)
 
 _TOKEN = "123456:ABC-DEF1234abcdef"
 _OTHER_TOKEN = "654321:ZYX-WVU9876fedcba"
@@ -262,8 +269,13 @@ class IngestIntegrationTests(TestCase):
         self.assertEqual(buffer.bot, self.bot)
         self.assertEqual(buffer.chat_id, "123")
         self.assertEqual(buffer.reply_to_message_id, 456)
-        self.assertEqual(buffer.text, "hello")
         self.assertEqual(buffer.last_message_ts, 1700000000)
+        stored = Update.model_validate(buffer.updates[0])
+        self.assertEqual(stored.update_id, 100)
+        self.assertEqual(stored.message.text, "  hello  ")
+        self.assertEqual(stored.message.message_id, 456)
+        self.assertEqual(stored.message.chat.id, 123)
+        self.assertEqual(int(stored.message.date.timestamp()), 1700000000)
         self.assertFalse(Job.objects.exists())
 
         self.bot.refresh_from_db()
@@ -278,6 +290,41 @@ class IngestIntegrationTests(TestCase):
         self.assertEqual(retry.method, "getUpdates")
         self.assertEqual(retry.field("offset"), "101")
         self.assertTrue(transport.sessions[1].closed)
+
+    def test_multiple_updates_are_grouped_and_flushed_in_order(self):
+        transport = FakeTelegramTransport()
+        transport.set_updates(
+            _TOKEN,
+            [
+                message_payload(100, text="first", message_id=1, date=1700000000),
+                message_payload(101, text="second", message_id=2, date=1700000005),
+            ],
+        )
+
+        with transport.patch():
+            telegram_ingest()
+
+        buffer = IntakeBuffer.objects.get()
+        stored = [Update.model_validate(item) for item in buffer.updates]
+        self.assertEqual([update.update_id for update in stored], [100, 101])
+        self.assertEqual(
+            [update.message.text for update in stored],
+            ["first", "second"],
+        )
+        self.assertEqual(buffer.message_count, 2)
+
+        IntakeBuffer.objects.filter(pk=buffer.pk).update(
+            last_received_at=datetime.now(dt_timezone.utc) - timedelta(seconds=60)
+        )
+        telegram_flush_intake_buffers()
+
+        job = Job.objects.get()
+        restored = [Update.model_validate(item) for item in job.raw_input]
+        self.assertEqual([update.update_id for update in restored], [100, 101])
+        self.assertEqual(
+            [update.message.text for update in restored],
+            ["first", "second"],
+        )
 
     @patch("django_telegram_q2.telegram.tasks.logger")
     def test_conflict_error_is_mapped_and_logged(self, logger):
@@ -315,7 +362,7 @@ class DeliveryIntegrationTests(TestCase):
             "bot": self.bot,
             "reply_target": "123",
             "reply_to_message_id": 456,
-            "raw_input": "hi",
+            "raw_input": [],
             "raw_output": "output",
             "processing_started_at": self.now,
             "processing_finished_at": self.now,
@@ -403,7 +450,7 @@ class AckIntegrationTests(TestCase):
             bot=self.bot,
             reply_target="123",
             reply_to_message_id=456,
-            raw_input="hello",
+            raw_input=[],
         )
 
     def test_sets_reaction_with_expected_payload(self):
@@ -534,7 +581,11 @@ class MultiBotIntegrationTests(TestCase):
         self.assertEqual(by_token[_OTHER_TOKEN].method, "getUpdates")
 
         buffers = {
-            (buffer.bot_id, buffer.text) for buffer in IntakeBuffer.objects.all()
+            (
+                buffer.bot_id,
+                Update.model_validate(buffer.updates[0]).message.text,
+            )
+            for buffer in IntakeBuffer.objects.all()
         }
         self.assertEqual(
             buffers,

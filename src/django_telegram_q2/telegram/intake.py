@@ -1,27 +1,27 @@
-"""Intake buffer layer — accumulates Telegram messages before Job creation."""
+"""Intake buffer layer — accumulates Telegram events before Job creation."""
 
 import logging
 from datetime import timedelta
+from typing import Any
 
-from aiogram.types import Update
+from aiogram.types import Message, Update
+from aiogram.utils.serialization import deserialize_telegram_object_to_python
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django_q.tasks import schedule
 
 from .models import Bot, IntakeBuffer, Job, TelegramUpdateReceipt
-from .updates import extract_prompt
+from .updates import extract_message
 
 logger = logging.getLogger(__name__)
 
 
 def accept_telegram_update(bot: Bot, update: Update) -> bool:
     """Accept a Telegram update exactly once across webhook and polling intake."""
-    prompt = extract_prompt(update)
-    if prompt is None:
+    message = extract_message(update)
+    if message is None:
         return False
-
-    message, text = prompt
 
     with transaction.atomic():
         _, created = TelegramUpdateReceipt.objects.get_or_create(
@@ -31,30 +31,34 @@ def accept_telegram_update(bot: Bot, update: Update) -> bool:
         if not created:
             return False
 
-        accept_telegram_message(
-            bot,
-            str(message.chat.id),
-            message.message_id,
-            int(message.date.timestamp()),
-            text,
-        )
+        accept_telegram_message(bot, message, update)
     return True
 
 
 def accept_telegram_message(
     bot: Bot,
-    chat_id: str,
-    message_id: int | None,
-    message_date: int,
-    text: str,
+    message: Message,
+    update: Update,
 ) -> IntakeBuffer:
-    """Accumulate a Telegram message into the intake buffer for the given bot/chat.
+    """Accumulate a Telegram event into the intake buffer for the given bot/chat.
 
     Groups consecutive messages within TELEGRAM_INTAKE_DEBOUNCE_SECONDS
     into one buffer. Messages beyond the interval trigger an immediate
     flush of the old buffer into a Job before creating a new buffer.
+
+    The original update is stored unchanged; grouping only appends it to the
+    buffer, preserving arrival order.
     """
     debounce = getattr(settings, "TELEGRAM_INTAKE_DEBOUNCE_SECONDS", 10)
+    chat_id = str(message.chat.id)
+    message_date = int(message.date.timestamp())
+    # ``model_dump`` cannot serialize aiogram's ``Default`` sentinels, so use
+    # the SDK's own JSON-compatible dumper. It resolves unset defaults and
+    # omits null fields; every non-null value Telegram sent is preserved.
+    update_payload: dict[str, Any] = deserialize_telegram_object_to_python(
+        update,
+        include_api_method_name=False,
+    )
 
     with transaction.atomic():
         buffer = (
@@ -67,20 +71,20 @@ def accept_telegram_message(
             buffer = IntakeBuffer.objects.create(
                 bot=bot,
                 chat_id=chat_id,
-                text=text,
+                updates=[update_payload],
                 message_count=1,
-                reply_to_message_id=message_id,
+                reply_to_message_id=message.message_id,
                 last_message_ts=message_date,
                 last_received_at=timezone.now(),
             )
         elif message_date - buffer.last_message_ts <= debounce:
-            buffer.text = "\n".join([buffer.text, text]) if buffer.text else text
+            buffer.updates = [*buffer.updates, update_payload]
             buffer.message_count += 1
             buffer.last_message_ts = message_date
             buffer.last_received_at = timezone.now()
             buffer.save(
                 update_fields=(
-                    "text",
+                    "updates",
                     "message_count",
                     "last_message_ts",
                     "last_received_at",
@@ -91,9 +95,9 @@ def accept_telegram_message(
             buffer = IntakeBuffer.objects.create(
                 bot=bot,
                 chat_id=chat_id,
-                text=text,
+                updates=[update_payload],
                 message_count=1,
-                reply_to_message_id=message_id,
+                reply_to_message_id=message.message_id,
                 last_message_ts=message_date,
                 last_received_at=timezone.now(),
             )
@@ -114,12 +118,12 @@ def accept_telegram_message(
 
 
 def _flush_intake(buffer: IntakeBuffer) -> None:
-    """Close the buffer and create a Job from its accumulated text."""
+    """Close the buffer and create a Job from its accumulated events."""
     Job.objects.create(
         bot=buffer.bot,
         reply_target=str(buffer.chat_id),
         reply_to_message_id=buffer.reply_to_message_id,
-        raw_input=buffer.text,
+        raw_input=list(buffer.updates),
     )
     buffer.flushed_at = timezone.now()
     buffer.save(update_fields=("flushed_at", "updated_at"))

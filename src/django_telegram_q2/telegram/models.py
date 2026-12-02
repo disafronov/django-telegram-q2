@@ -111,7 +111,8 @@ class Job(models.Model):
     bot = models.ForeignKey(Bot, on_delete=models.PROTECT)
     reply_target = models.TextField()
     reply_to_message_id = models.PositiveBigIntegerField(null=True, blank=True)
-    raw_input = models.TextField()
+    # JSON-compatible aiogram Update payloads, in the order they were accepted.
+    raw_input = models.JSONField(default=list)
     raw_output = models.TextField(null=True, blank=True)
     processing_error = models.TextField(null=True, blank=True)
     delivery_error = models.TextField(null=True, blank=True)
@@ -229,7 +230,8 @@ class IntakeBuffer(models.Model):
     bot = models.ForeignKey(Bot, on_delete=models.CASCADE)
     chat_id = models.CharField(max_length=255)
     reply_to_message_id = models.PositiveBigIntegerField(null=True, blank=True)
-    text = models.TextField()
+    # JSON-compatible aiogram Update payloads, in arrival order.
+    updates = models.JSONField(default=list)
     message_count = models.PositiveIntegerField(default=1)
     last_message_ts = models.PositiveBigIntegerField()
     last_received_at = models.DateTimeField()
