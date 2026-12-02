@@ -6,9 +6,11 @@ import logging
 from typing import Any, get_args
 
 import aiogram.methods as methods_module
+from aiogram.methods import SetMessageReaction
 from aiogram.methods.base import TelegramMethod
 from aiogram.types import BufferedInputFile, InputFile
 from aiogram.utils.serialization import deserialize_telegram_object
+from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
 from django.utils import timezone
@@ -89,6 +91,71 @@ def serialize_methods(
         serialized.append(dumped.data)
 
     return serialized, files
+
+
+def ack_reaction_enabled() -> bool:
+    """Return whether the service ACK reaction is configured at all."""
+    return bool(getattr(settings, "TELEGRAM_ACK_REACTION", ""))
+
+
+def targets_source_message(job: Job, method: TelegramMethod[Any]) -> bool:
+    """Return whether *method* changes the reaction of the Job's message.
+
+    Only a reaction on the exact ``(chat_id, message_id)`` pair the Job was
+    created from belongs to the service reaction lifecycle. Reactions on any
+    other message are application output and never count as a replacement.
+    """
+    return (
+        isinstance(method, SetMessageReaction)
+        and method.message_id == job.message_id
+        and method.chat_id == job.chat_id
+    )
+
+
+def is_source_reaction_removal(job: Job, method: TelegramMethod[Any]) -> bool:
+    """Return whether *method* deletes the reaction of the Job's message."""
+    return (
+        isinstance(method, SetMessageReaction)
+        and targets_source_message(job, method)
+        and not method.reaction
+    )
+
+
+def _with_ack_cleanup(
+    job: Job,
+    methods: list[TelegramMethod[Any]],
+) -> list[TelegramMethod[Any]]:
+    """Append the removal of the service ACK reaction when the app keeps none.
+
+    The removal becomes a regular delivery operation, so it is serialized into
+    ``raw_output`` together with the application operations. It therefore
+    shares their cursor, automatic retry schedule, FIFO position, and terminal
+    failure semantics: there is no separate cleanup step that could be lost
+    between a finished delivery and the removal itself.
+
+    An application that reacts to the source message owns that reaction: a set
+    keeps it as is, and an explicit removal already clears the service
+    reaction. Only when the application returns no reaction operation for the
+    source message (including an empty operation list) is the cleanup added.
+    A disabled ACK never added a service reaction, so there is nothing to
+    remove.
+    """
+    if (
+        not ack_reaction_enabled()
+        or job.ack_finished_at is None
+        or job.message_id is None
+    ):
+        return methods
+    if any(targets_source_message(job, method) for method in methods):
+        return methods
+    return [
+        *methods,
+        SetMessageReaction(
+            chat_id=job.chat_id,
+            message_id=job.message_id,
+            reaction=[],
+        ),
+    ]
 
 
 def _persist_result(job: Job, serialized: list[dict[str, Any]]) -> None:
@@ -199,9 +266,14 @@ def store_result(
     job: Job,
     methods: list[TelegramMethod[Any]],
 ) -> None:
-    """Serialize and persist methods plus attachments before delivery."""
+    """Serialize and persist methods plus attachments before delivery.
+
+    The service ACK reaction cleanup is appended to the persisted operation
+    list when the application does not own the source message reaction, so the
+    reaction lifecycle is durable and retried like any other operation.
+    """
     backend = get_attachment_backend()
-    serialized, files = serialize_methods(methods)
+    serialized, files = serialize_methods(_with_ack_cleanup(job, methods))
 
     if backend == ATTACHMENT_BACKEND_DATABASE:
         _store_database(job, serialized, files)

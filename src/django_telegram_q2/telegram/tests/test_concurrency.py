@@ -4,8 +4,10 @@ SQLite ignores ``select_for_update()`` and serializes writers at the database
 level, so these tests are skipped there. Run them with ``DATABASE_HOST`` set.
 """
 
+import asyncio
 import threading
 import time
+from typing import Any
 from unittest import skipUnless
 from unittest.mock import MagicMock, patch
 
@@ -76,6 +78,7 @@ class ConcurrentClaimTests(TransactionTestCase):
             user_id=user_id,
             message_id=1,
             raw_input=[],
+            ack_finished_at=timezone.now(),
         )
 
     def run_claim_race(
@@ -239,6 +242,7 @@ class ConcurrentClaimPathTests(TransactionTestCase):
             "user_id": user_id,
             "message_id": 1,
             "raw_input": [],
+            "ack_finished_at": timezone.now(),
         }
         if processed:
             values.update(
@@ -355,6 +359,7 @@ class ConcurrentAdminReopenTests(TransactionTestCase):
             "user_id": 1,
             "message_id": 1,
             "raw_input": [],
+            "ack_finished_at": timezone.now(),
         }
         values.update(overrides)
         return Job.objects.create(**values)
@@ -413,3 +418,143 @@ class ConcurrentAdminReopenTests(TransactionTestCase):
         later.refresh_from_db()
         self.assertIsNone(historical.processing_started_at)
         self.assertIsNotNone(later.processing_started_at)
+
+
+class _BlockingReactionBot:
+    """Bot whose reaction call blocks while the ACK transaction is open."""
+
+    def __init__(
+        self,
+        entered: threading.Event,
+        release: threading.Event,
+        calls: list[dict],
+    ) -> None:
+        self.entered = entered
+        self.release = release
+        self.calls = calls
+
+    async def set_message_reaction(self, **kwargs) -> None:
+        self.calls.append(kwargs)
+        self.entered.set()
+        # Waiting on a thread event would block the event loop forever; poll
+        # it while yielding so the enclosing transaction can stay open.
+        while not self.release.is_set():
+            await asyncio.sleep(0)
+
+
+class _SilentWorker(Worker):
+    """Worker that records the bot ids it processed."""
+
+    def __init__(self, seen: list[int]) -> None:
+        self.seen = seen
+
+    def process(self, *, bot_id, updates):
+        self.seen.append(bot_id)
+        return [], None
+
+
+@skipUnless(connection.vendor == "postgresql", "row locks require PostgreSQL")
+class ConcurrentAckTests(TransactionTestCase):
+    """The ACK attempt is exclusive and gates the processing claim."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="ack-race-bot",
+            telegram_api_token="telegram-token",
+        )
+
+    def job(self, **overrides) -> Job:
+        values = {
+            "bot": self.bot,
+            "chat_id": 1,
+            "user_id": 1,
+            "message_id": 1,
+            "raw_input": [],
+        }
+        values.update(overrides)
+        return Job.objects.create(**values)
+
+    def run_thread(self, target, errors: list[BaseException]) -> threading.Thread:
+        def wrapper() -> None:
+            try:
+                target()
+            except BaseException as exc:  # pragma: no cover - diagnostics
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=wrapper)
+        thread.start()
+        return thread
+
+    def start_ack(self, job: Job, bot: Any, errors: list[BaseException]) -> Any:
+        """Run telegram_ack in a thread with a blocking Bot transport."""
+        from asgiref.sync import async_to_sync
+
+        from ..tasks import telegram_ack
+
+        def run_bot(_token, action):
+            async def _invoke():
+                return await action(bot)
+
+            return async_to_sync(_invoke)()
+
+        def invoke() -> None:
+            with patch("django_telegram_q2.telegram.tasks.run_bot", run_bot):
+                telegram_ack(job.pk)
+
+        return self.run_thread(invoke, errors)
+
+    def test_concurrent_ack_calls_set_the_reaction_once(self):
+        job = self.job()
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[dict] = []
+        errors: list[BaseException] = []
+        holder = self.start_ack(
+            job,
+            _BlockingReactionBot(entered, release, calls),
+            errors,
+        )
+        self.assertTrue(entered.wait(10))
+
+        # The second execution finds the row claimed and leaves the message
+        # alone instead of adding a duplicate reaction.
+        from ..tasks import telegram_ack
+
+        telegram_ack(job.pk)
+
+        release.set()
+        holder.join(10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(calls), 1)
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+
+    def test_processing_cannot_claim_while_the_ack_holds_the_row(self):
+        job = self.job()
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        seen: list[int] = []
+        holder = self.start_ack(
+            job,
+            _BlockingReactionBot(entered, release, []),
+            errors,
+        )
+        self.assertTrue(entered.wait(10))
+
+        _SilentWorker(seen).run(job_pk=job.pk)
+        self.assertEqual(seen, [])
+
+        release.set()
+        holder.join(10)
+        self.assertEqual(errors, [])
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+        self.assertIsNone(job.processing_started_at)
+
+        _SilentWorker(seen).run(job_pk=job.pk)
+        self.assertEqual(seen, [self.bot.pk])

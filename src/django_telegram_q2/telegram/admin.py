@@ -1,7 +1,6 @@
 import json
 from typing import Any
 
-from django.conf import settings
 from django.contrib import admin, messages
 from django.db import transaction
 from django.db.models import Q, QuerySet
@@ -13,6 +12,7 @@ from django_q.tasks import async_task
 
 from ..common.admin import CHANGES_FIELDSET, AdminModelForm
 from .models import Bot, Job, JobAttachment
+from .tasks import enqueue_ack_chain
 
 JOB_PREVIEW_LENGTH = 80
 
@@ -187,6 +187,7 @@ class JobAdmin(admin.ModelAdmin):
         "raw_output_preview",
         "processing_error_preview",
         "delivery_error_preview",
+        "ack_finished_at",
         "processing_started_at",
         "processing_finished_at",
         "delivery_started_at",
@@ -223,6 +224,7 @@ class JobAdmin(admin.ModelAdmin):
             "Pipeline",
             {
                 "fields": (
+                    "ack_finished_at",
                     "processing_started_at",
                     "processing_finished_at",
                     "delivery_started_at",
@@ -245,6 +247,7 @@ class JobAdmin(admin.ModelAdmin):
         "raw_output",
         "processing_error",
         "delivery_error",
+        "ack_finished_at",
         "processing_started_at",
         "processing_finished_at",
         "delivery_started_at",
@@ -294,6 +297,11 @@ class JobAdmin(admin.ModelAdmin):
         Reopening a historical Job whose later Jobs already finished does not
         reorder those Jobs: they stay finished, and only later unfinished Jobs
         wait for it.
+
+        ``ack_finished_at`` is reset as well, and the queued chain runs the ACK
+        attempt before processing, so a replayed Job goes through the same
+        ACK → processing lifecycle as a new one. Delivery retries leave the ACK
+        state alone: they never re-run processing or re-add the reaction.
         """
         pks = list(queryset.values_list("pk", flat=True))
         reopen_pks: list[int] = []
@@ -315,6 +323,7 @@ class JobAdmin(admin.ModelAdmin):
             if reopen_pks:
                 JobAttachment.objects.filter(job_id__in=reopen_pks).delete()
                 reopened = Job.objects.filter(pk__in=reopen_pks).update(
+                    ack_finished_at=None,
                     processing_started_at=None,
                     processing_finished_at=None,
                     raw_output=None,
@@ -328,7 +337,7 @@ class JobAdmin(admin.ModelAdmin):
                     updated_at=timezone.now(),
                 )
         for pk in reopen_pks:
-            async_task(settings.Q2_PROCESSING_FUNC, pk)
+            enqueue_ack_chain(pk)
         self.message_user(
             request,
             f"Reopened {reopened} job(s) for processing; skipped {skipped} "

@@ -4,14 +4,18 @@ import logging
 from datetime import datetime, timedelta
 
 from aiogram import Bot as TelegramBot
-from aiogram.exceptions import TelegramAPIError, TelegramConflictError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramConflictError,
+)
 from aiogram.types import ReactionTypeEmoji
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django_q.models import Schedule
-from django_q.tasks import async_task
+from django_q.tasks import async_chain, async_task
 
 from ..common.sanitize import sanitize_error
 from . import outputs
@@ -23,15 +27,57 @@ from .sdk import run_bot
 logger = logging.getLogger(__name__)
 
 DELIVERY_TASK_FUNC = "django_telegram_q2.telegram.tasks.telegram_deliver"
+ACK_TASK_FUNC = "django_telegram_q2.telegram.tasks.telegram_ack"
+
+
+def enqueue_ack_chain(job_pk: int) -> None:
+    """Queue the ACK attempt and processing as one ordered Q2 chain.
+
+    django-q2 enqueues the next chain element from its monitor right after the
+    previous task result is saved, so processing starts only after the ACK
+    attempt returned. The chain is a scheduling aid, not the guarantee: the
+    persisted ``ack_finished_at`` in ``ready_for_processing()`` decides
+    whether processing may run, so a lost or duplicated chain never lets
+    processing bypass the ACK.
+
+    The chain relies on django-q2 saving the intermediate result
+    (``Q_CLUSTER["save_limit"] >= 0``, the default) and must not be enqueued
+    with ``save=False``.
+    """
+    async_chain(
+        [
+            (ACK_TASK_FUNC, (job_pk,), {}),
+            (settings.Q2_PROCESSING_FUNC, (job_pk,), {}),
+        ]
+    )
+
+
+def enqueue_processing(job_pk: int) -> None:
+    """Enqueue processing, prepending the ACK attempt when it never finished.
+
+    Callers that select a Job by its FIFO position do not know whether the ACK
+    attempt already ran; checking here keeps every hand-off and recovery path
+    on the same ACK → processing sequence. A Job that vanished resolves to the
+    chain: both tasks then find nothing to do.
+    """
+    ack_finished_at = (
+        Job.objects.filter(pk=job_pk).values_list("ack_finished_at", flat=True).first()
+    )
+    if ack_finished_at is None:
+        enqueue_ack_chain(job_pk)
+        return
+    async_task(settings.Q2_PROCESSING_FUNC, job_pk)
 
 
 def _enqueue_next_stage(job_pk: int, *, delivery: bool) -> None:
     """Enqueue the next ready Job of the same subscriber for a pipeline stage.
 
-    Only the earliest ready Job is picked; the readiness predicates already
-    enforce per-subscriber FIFO, so a stale or repeated call simply finds no
-    eligible Job. The periodic tasks remain the backstop when this immediate
-    hand-off cannot run.
+    Only the earliest Job of the subscriber's queue is picked; the readiness
+    predicates already enforce per-subscriber FIFO, so a stale or repeated call
+    simply finds no eligible Job. The periodic tasks remain the backstop when
+    this immediate hand-off cannot run. Processing hand-off is ACK-aware: an
+    outstanding ACK is scheduled together with the Job instead of being
+    skipped by ``ready_for_processing()``.
     """
     job = Job.objects.filter(pk=job_pk).only("bot_id", "chat_id", "user_id").first()
     if job is None:
@@ -41,14 +87,24 @@ def _enqueue_next_stage(job_pk: int, *, delivery: bool) -> None:
         chat_id=job.chat_id,
         user_id=job.user_id,
     )
-    queue = queue.ready_for_delivery() if delivery else queue.ready_for_processing()
-    next_pk = queue.order_by("created_at", "id").values_list("pk", flat=True).first()
-    if next_pk is None:
-        return
     if delivery:
-        async_task(DELIVERY_TASK_FUNC, next_pk)
-    else:
-        async_task(settings.Q2_PROCESSING_FUNC, next_pk)
+        next_pk = (
+            queue.ready_for_delivery()
+            .order_by("created_at", "id")
+            .values_list("pk", flat=True)
+            .first()
+        )
+        if next_pk is not None:
+            async_task(DELIVERY_TASK_FUNC, next_pk)
+        return
+    next_pk = (
+        queue.processing_queue_head()
+        .order_by("created_at", "id")
+        .values_list("pk", flat=True)
+        .first()
+    )
+    if next_pk is not None:
+        enqueue_processing(next_pk)
 
 
 def enqueue_next_processing(job_pk: int) -> None:
@@ -136,30 +192,60 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
 
 
 def telegram_ack(job_id: int) -> None:
-    """React to the user's message to acknowledge queueing."""
-    reaction = settings.TELEGRAM_ACK_REACTION
-    if not reaction:
-        return
-    job = Job.objects.select_related("bot").filter(pk=job_id).first()
-    if job is None:
-        logger.warning("telegram_ack: job %d not found", job_id)
-        return
-    message_id = job.message_id
-    if message_id is None:
-        return
-    try:
-        run_bot(
-            job.bot.telegram_api_token,
-            lambda telegram_bot: telegram_bot.set_message_reaction(
-                chat_id=job.chat_id,
-                message_id=message_id,
-                reaction=[ReactionTypeEmoji(emoji=reaction)],
-            ),
+    """Finish the ACK attempt of a Job and react to its source message.
+
+    The attempt always records ``ack_finished_at``: when the reaction is set,
+    when Telegram rejects the request, when ACK is disabled, when the Job has
+    no message to react to, and when the reaction was already cleaned up after
+    delivery. Processing depends on the attempt finishing, never on the Bot API
+    call succeeding.
+
+    Concurrency and replay are handled by locking the Job row without waiting:
+    a duplicate or stale chain finds the row already claimed or already
+    acknowledged and does not touch the message. A stale ACK task must not
+    revive the reaction after delivery finished.
+    """
+    now = timezone.now()
+    with transaction.atomic():
+        job = (
+            Job.objects.select_for_update(skip_locked=True, of=("self",))
+            .select_related("bot")
+            .filter(pk=job_id)
+            .first()
         )
-    except Exception as exc:
-        logger.error(
-            "telegram_ack: job %d failed: %s", job_id, exc, exc_info=settings.DEBUG
-        )
+        if job is None:
+            # Either the Job is gone or a concurrent execution already holds
+            # its row; both mean this attempt must not touch the message.
+            logger.warning(
+                "telegram_ack: job %d is missing or claimed by another execution",
+                job_id,
+            )
+            return
+        if job.ack_finished_at is not None:
+            logger.debug("telegram_ack: job %d already acknowledged", job_id)
+            return
+
+        reaction = getattr(settings, "TELEGRAM_ACK_REACTION", "")
+        message_id = job.message_id
+        if reaction and message_id is not None and job.delivery_finished_at is None:
+            try:
+                run_bot(
+                    job.bot.telegram_api_token,
+                    lambda telegram_bot: telegram_bot.set_message_reaction(
+                        chat_id=job.chat_id,
+                        message_id=message_id,
+                        reaction=[ReactionTypeEmoji(emoji=reaction)],
+                    ),
+                )
+            except Exception as exc:
+                logger.error(
+                    "telegram_ack: job %d failed: %s",
+                    job_id,
+                    exc,
+                    exc_info=settings.DEBUG,
+                )
+
+        Job.objects.filter(pk=job.pk).update(ack_finished_at=now, updated_at=now)
 
 
 def telegram_setup() -> None:
@@ -406,6 +492,45 @@ def _record_terminal_delivery_failure(
     )
 
 
+def _should_clear_ack_reaction(job: Job) -> bool:
+    """Return whether a service ACK reaction may still sit on the Job message.
+
+    Only a Job whose ACK attempt finished under an enabled reaction can carry
+    one; the cleanup is disabled together with the ACK itself.
+    """
+    return (
+        outputs.ack_reaction_enabled()
+        and job.ack_finished_at is not None
+        and job.message_id is not None
+    )
+
+
+async def _clear_ack_reaction(
+    telegram_bot: TelegramBot,
+    *,
+    chat_id: int,
+    message_id: int,
+) -> None:
+    """Remove the service reaction from the Job's source message.
+
+    A deleted message cannot keep a reaction, so a permanent Bot API rejection
+    is not a delivery failure. Transient failures propagate and are retried by
+    the delivery policy of the enclosing attempt.
+    """
+    try:
+        await telegram_bot.set_message_reaction(
+            chat_id=chat_id,
+            message_id=message_id,
+            reaction=[],
+        )
+    except TelegramBadRequest:
+        logger.debug(
+            "Delivery: message %s in chat %s cannot hold a reaction",
+            message_id,
+            chat_id,
+        )
+
+
 def telegram_deliver(job_pk: int | None = None) -> None:
     """Deliver a completed Job response to Telegram (signal or poll-driven)."""
     # Invalid retry settings must fail before a Job is claimed, instead of
@@ -468,8 +593,21 @@ def telegram_deliver(job_pk: int | None = None) -> None:
         if job.processing_error:
             processing_error = job.processing_error
             logger.info("Delivery: job %d — sending error to chat %s", job.pk, chat_id)
+            # A failed Job must not keep the service reaction either. The
+            # removal is part of this delivery attempt (before the error
+            # message), so a transient failure is retried by the normal
+            # delivery policy instead of being lost after completion.
+            reaction_message_id = (
+                message_id if _should_clear_ack_reaction(job) else None
+            )
 
             async def _send_error(telegram_bot: TelegramBot) -> None:
+                if reaction_message_id is not None:
+                    await _clear_ack_reaction(
+                        telegram_bot,
+                        chat_id=chat_id,
+                        message_id=reaction_message_id,
+                    )
                 await telegram_bot.send_message(
                     chat_id=chat_id,
                     text=processing_error,
@@ -508,7 +646,19 @@ def telegram_deliver(job_pk: int | None = None) -> None:
                 async def _deliver(telegram_bot: TelegramBot) -> None:
                     # One Bot session carries the whole remaining sequence.
                     for offset, method in enumerate(methods):
-                        await telegram_bot(method)
+                        try:
+                            await telegram_bot(method)
+                        except TelegramBadRequest:
+                            # A reaction can no longer be removed when the
+                            # source message was deleted; the reaction is gone
+                            # with it, so this is not a delivery failure.
+                            if not outputs.is_source_reaction_removal(job, method):
+                                raise
+                            logger.debug(
+                                "Delivery: job %d — source message has no "
+                                "reaction to remove",
+                                job.pk,
+                            )
                         # Persist progress after each confirmed API call and
                         # before the next operation. Sync ORM access runs in
                         # the Django thread through sync_to_async.

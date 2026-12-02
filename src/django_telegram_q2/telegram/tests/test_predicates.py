@@ -22,6 +22,7 @@ class JobSelectionPredicatesTests(TestCase):
             bot=bot,
             chat_id=1,
             raw_input=[],
+            ack_finished_at=now,
         )
 
         cls.in_progress = Job.objects.create(
@@ -83,6 +84,7 @@ class DerivedJobStatesTests(TestCase):
             bot=bot,
             chat_id=1,
             raw_input=[],
+            ack_finished_at=now,
         )
         cls.processing = Job.objects.create(
             user_id=1,

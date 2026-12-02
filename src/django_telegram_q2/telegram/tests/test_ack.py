@@ -1,0 +1,653 @@
+"""ACK → processing ordering and the service reaction lifecycle."""
+
+from datetime import timedelta
+from unittest.mock import patch
+
+from aiogram.exceptions import TelegramBadRequest, TelegramServerError
+from aiogram.methods import SendMessage, SetMessageReaction
+from aiogram.types import ReactionTypeEmoji
+from aiogram.utils.serialization import deserialize_telegram_object
+from asgiref.sync import async_to_sync
+from django.conf import settings
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from django_q.models import Schedule
+
+from .. import outputs
+from ..models import Bot, Job
+from ..tasks import (
+    ACK_TASK_FUNC,
+    enqueue_ack_chain,
+    enqueue_next_processing,
+    enqueue_processing,
+    telegram_ack,
+    telegram_deliver,
+)
+from ..worker import Worker
+
+_TOKEN = "123456:ABC-DEF1234abcdef"
+
+
+def method_payload(method) -> dict:
+    """Serialize a TelegramMethod for storage in Job.raw_output."""
+    return deserialize_telegram_object(method).data
+
+
+class RecordingBot:
+    """Minimal Bot replacement that records methods and can fail once."""
+
+    def __init__(self, fail_on: int | None = None, error: Exception | None = None):
+        self.methods = []
+        self.fail_on = fail_on
+        self.error = error
+
+    def _record(self, method):
+        self.methods.append(method)
+        if self.fail_on is not None and len(self.methods) == self.fail_on:
+            if self.error is not None:
+                raise self.error
+            raise TelegramServerError(method, "api down")
+
+    async def __call__(self, method):
+        self._record(method)
+
+    async def set_message_reaction(self, **kwargs):
+        self._record(SetMessageReaction(**kwargs))
+
+    async def send_message(self, **kwargs):
+        self._record(SendMessage(**kwargs))
+
+
+def fake_run_bot(bot: RecordingBot):
+    """Return a run_bot replacement that executes the action with *bot*."""
+
+    def _run(_token, action):
+        # Wrap the aiogram-style lambda in a real coroutine so the sync
+        # bridge does not warn about a non-async callable.
+        async def _invoke():
+            return await action(bot)
+
+        return async_to_sync(_invoke)()
+
+    return _run
+
+
+class AckTestCase(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(name="ack-test-bot", telegram_api_token=_TOKEN)
+
+    def job(self, *, ack: bool = True, **overrides) -> Job:
+        """Create a Job, acknowledged unless asked otherwise."""
+        values = {
+            "bot": self.bot,
+            "chat_id": 123,
+            "user_id": 1,
+            "message_id": 456,
+            "raw_input": [],
+            "ack_finished_at": timezone.now() if ack else None,
+        }
+        values.update(overrides)
+        return Job.objects.create(**values)
+
+    def claimed_job(self, **overrides) -> Job:
+        """Create an acknowledged Job that the worker has already claimed."""
+        overrides.setdefault("processing_started_at", timezone.now())
+        return self.job(**overrides)
+
+    def processed_job(self, methods: list | None = None) -> Job:
+        """Create a Job with a finished processing stage and stored output."""
+        job = self.job(
+            raw_output=[],
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+        )
+        if methods is not None:
+            outputs.store_result(job, methods)
+            job.refresh_from_db()
+        return job
+
+    def deliver(self, job: Job, bot: RecordingBot) -> None:
+        with patch(
+            "django_telegram_q2.telegram.tasks.run_bot",
+            side_effect=fake_run_bot(bot),
+        ):
+            telegram_deliver(job_pk=job.pk)
+
+
+class AckChainPlanningTests(AckTestCase):
+    @patch("django_telegram_q2.telegram.tasks.async_chain")
+    def test_chain_runs_ack_before_processing(self, mock_chain):
+        enqueue_ack_chain(7)
+
+        mock_chain.assert_called_once_with(
+            [
+                (ACK_TASK_FUNC, (7,), {}),
+                (settings.Q2_PROCESSING_FUNC, (7,), {}),
+            ]
+        )
+
+    @patch("django_telegram_q2.telegram.tasks.async_task")
+    @patch("django_telegram_q2.telegram.tasks.async_chain")
+    def test_processing_hand_off_prepends_a_pending_ack(self, mock_chain, mock_task):
+        job = self.job(ack=False)
+
+        enqueue_processing(job.pk)
+
+        mock_chain.assert_called_once_with(
+            [
+                (ACK_TASK_FUNC, (job.pk,), {}),
+                (settings.Q2_PROCESSING_FUNC, (job.pk,), {}),
+            ]
+        )
+        mock_task.assert_not_called()
+
+    @patch("django_telegram_q2.telegram.tasks.async_task")
+    @patch("django_telegram_q2.telegram.tasks.async_chain")
+    def test_processing_hand_off_skips_a_finished_ack(self, mock_chain, mock_task):
+        job = self.job()
+
+        enqueue_processing(job.pk)
+
+        mock_task.assert_called_once_with(settings.Q2_PROCESSING_FUNC, job.pk)
+        mock_chain.assert_not_called()
+
+    @patch("django_telegram_q2.telegram.tasks.async_task")
+    @patch("django_telegram_q2.telegram.tasks.async_chain")
+    def test_missing_job_falls_back_to_the_chain(self, mock_chain, mock_task):
+        enqueue_processing(10**9)
+
+        mock_chain.assert_called_once()
+        mock_task.assert_not_called()
+
+
+class AckTaskTests(AckTestCase):
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ack_sets_the_reaction_and_finishes_the_attempt(self, run_bot):
+        bot = RecordingBot()
+        run_bot.side_effect = fake_run_bot(bot)
+        job = self.job(ack=False)
+
+        telegram_ack(job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+        [method] = bot.methods
+        self.assertIsInstance(method, SetMessageReaction)
+        self.assertEqual(method.chat_id, 123)
+        self.assertEqual(method.message_id, 456)
+        self.assertEqual(
+            method.reaction,
+            [ReactionTypeEmoji(emoji=settings.TELEGRAM_ACK_REACTION)],
+        )
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_telegram_failure_still_finishes_the_attempt(self, run_bot):
+        run_bot.side_effect = TelegramServerError(
+            SetMessageReaction(chat_id=123, message_id=456),
+            "api down",
+        )
+        job = self.job(ack=False)
+
+        telegram_ack(job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+
+    @override_settings(TELEGRAM_ACK_REACTION="")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_disabled_ack_finishes_without_calling_telegram(self, run_bot):
+        job = self.job(ack=False)
+
+        telegram_ack(job.pk)
+
+        run_bot.assert_not_called()
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_job_without_message_finishes_without_calling_telegram(self, run_bot):
+        job = self.job(ack=False, message_id=None)
+
+        telegram_ack(job.pk)
+
+        run_bot.assert_not_called()
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_repeated_call_does_not_restore_the_reaction(self, run_bot):
+        job = self.job()
+
+        telegram_ack(job.pk)
+
+        run_bot.assert_not_called()
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_stale_ack_after_delivery_does_not_restore_the_reaction(self, run_bot):
+        job = self.job(
+            ack=False,
+            raw_output=[],
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+            delivery_started_at=timezone.now(),
+            delivery_finished_at=timezone.now(),
+        )
+
+        telegram_ack(job.pk)
+
+        run_bot.assert_not_called()
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.logger")
+    def test_missing_job_logs_a_warning(self, mock_logger):
+        telegram_ack(10**9)
+
+        mock_logger.warning.assert_called_once()
+
+
+class ProcessingGateTests(AckTestCase):
+    def test_unacknowledged_head_is_not_ready(self):
+        job = self.job(ack=False)
+
+        self.assertNotIn(job, Job.objects.ready_for_processing())
+        self.assertIn(job, Job.objects.awaiting_ack())
+
+        Job.objects.filter(pk=job.pk).update(ack_finished_at=timezone.now())
+
+        self.assertIn(job, Job.objects.ready_for_processing())
+        self.assertNotIn(job, Job.objects.awaiting_ack())
+
+    def test_later_job_is_not_a_recovery_candidate(self):
+        first = self.job(ack=False)
+        second = self.job(ack=False)
+
+        self.assertEqual(
+            list(Job.objects.awaiting_ack().values_list("pk", flat=True)),
+            [first.pk],
+        )
+        self.assertNotIn(
+            second.pk, Job.objects.ready_for_processing().values_list("pk", flat=True)
+        )
+
+    def test_worker_does_not_process_before_the_ack(self):
+        seen: list[int] = []
+        job = self.job(ack=False)
+
+        class _Sub(Worker):
+            def process(self, *, bot_id, updates):
+                seen.append(bot_id)
+                return [], None
+
+        _Sub().run(job_pk=job.pk)
+
+        self.assertEqual(seen, [])
+        job.refresh_from_db()
+        self.assertIsNone(job.processing_started_at)
+
+    def test_poll_replans_the_ack_chain_of_the_head(self):
+        job = self.job(ack=False)
+        seen: list[int] = []
+
+        class _Sub(Worker):
+            def process(self, *, bot_id, updates):
+                seen.append(bot_id)
+                return [], None
+
+        with (
+            patch("django_telegram_q2.telegram.worker.enqueue_ack_chain") as mock_chain,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            _Sub().run()
+
+        mock_chain.assert_called_once_with(job.pk)
+        self.assertEqual(seen, [])
+
+    def test_recovery_respects_poll_filters(self):
+        self.job(ack=False)
+
+        class _Sub(Worker):
+            poll_filters = {"bot__name": "no-such-bot"}
+
+            def process(self, *, bot_id, updates):
+                return [], None
+
+        with (
+            patch("django_telegram_q2.telegram.worker.enqueue_ack_chain") as mock_chain,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            _Sub().run()
+
+        mock_chain.assert_not_called()
+
+    def test_unacknowledged_job_does_not_block_another_subscriber(self):
+        blocked = self.job(ack=False, chat_id=1, user_id=1)
+        other = self.job(chat_id=2, user_id=2)
+
+        ready = Job.objects.ready_for_processing()
+        self.assertIn(other, ready)
+        self.assertNotIn(blocked, ready)
+
+    def test_fifo_hand_off_schedules_the_ack_chain_of_the_next_job(self):
+        first = self.processed_job()
+        second = self.job(ack=False)
+
+        with (
+            patch("django_telegram_q2.telegram.tasks.enqueue_ack_chain") as chain,
+            patch("django_telegram_q2.telegram.tasks.async_task") as task,
+        ):
+            enqueue_next_processing(first.pk)
+
+        chain.assert_called_once_with(second.pk)
+        task.assert_not_called()
+
+
+class AckCleanupPlanTests(AckTestCase):
+    def test_application_without_reaction_gets_a_cleanup_operation(self):
+        job = self.claimed_job()
+
+        outputs.store_result(job, [SendMessage(chat_id=123, text="hi")])
+
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage", "setMessageReaction"],
+        )
+        cleanup = job.raw_output[-1]
+        self.assertEqual(cleanup["chat_id"], 123)
+        self.assertEqual(cleanup["message_id"], 456)
+        self.assertEqual(cleanup["reaction"], [])
+
+    def test_empty_operation_list_still_cleans_up(self):
+        job = self.claimed_job()
+
+        outputs.store_result(job, [])
+
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["setMessageReaction"],
+        )
+
+    def test_application_reaction_is_kept(self):
+        reaction = SetMessageReaction(
+            chat_id=123,
+            message_id=456,
+            reaction=[ReactionTypeEmoji(emoji="👍")],
+        )
+        job = self.claimed_job()
+
+        outputs.store_result(job, [reaction])
+
+        job.refresh_from_db()
+        self.assertEqual(job.raw_output, [method_payload(reaction)])
+
+    def test_application_removal_is_not_duplicated(self):
+        removal = SetMessageReaction(chat_id=123, message_id=456, reaction=[])
+        job = self.claimed_job()
+
+        outputs.store_result(job, [removal])
+
+        job.refresh_from_db()
+        self.assertEqual(job.raw_output, [method_payload(removal)])
+
+    def test_reaction_on_another_message_is_not_a_replacement(self):
+        other = SetMessageReaction(
+            chat_id=123,
+            message_id=999,
+            reaction=[ReactionTypeEmoji(emoji="👍")],
+        )
+        job = self.claimed_job()
+
+        outputs.store_result(job, [other])
+
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["setMessageReaction", "setMessageReaction"],
+        )
+        self.assertEqual(job.raw_output[-1]["message_id"], 456)
+        self.assertEqual(job.raw_output[-1]["reaction"], [])
+
+    @override_settings(TELEGRAM_ACK_REACTION="")
+    def test_disabled_ack_adds_no_cleanup(self):
+        job = self.claimed_job()
+
+        outputs.store_result(job, [])
+
+        job.refresh_from_db()
+        self.assertEqual(job.raw_output, [])
+
+    def test_unfinished_ack_adds_no_cleanup(self):
+        job = self.claimed_job(ack=False)
+
+        outputs.store_result(job, [])
+
+        job.refresh_from_db()
+        self.assertEqual(job.raw_output, [])
+
+    def test_missing_message_adds_no_cleanup(self):
+        job = self.claimed_job(message_id=None)
+
+        outputs.store_result(job, [])
+
+        job.refresh_from_db()
+        self.assertEqual(job.raw_output, [])
+
+
+class AckCleanupDeliveryTests(AckTestCase):
+    def test_cleanup_runs_after_the_application_operations(self):
+        message = SendMessage(chat_id=123, text="hi")
+        job = self.processed_job([message])
+        bot = RecordingBot()
+
+        self.deliver(job, bot)
+
+        self.assertEqual(len(bot.methods), 2)
+        self.assertEqual(bot.methods[0], message)
+        self.assertIsInstance(bot.methods[1], SetMessageReaction)
+        self.assertEqual(bot.methods[1].reaction, [])
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    def test_application_reaction_is_preserved(self):
+        reaction = SetMessageReaction(
+            chat_id=123,
+            message_id=456,
+            reaction=[ReactionTypeEmoji(emoji="👍")],
+        )
+        job = self.processed_job([reaction])
+        bot = RecordingBot()
+
+        self.deliver(job, bot)
+
+        self.assertEqual(bot.methods, [reaction])
+
+    def test_empty_output_still_clears_the_service_reaction(self):
+        job = self.processed_job([])
+        bot = RecordingBot()
+
+        self.deliver(job, bot)
+
+        self.assertEqual(len(bot.methods), 1)
+        self.assertIsInstance(bot.methods[0], SetMessageReaction)
+        self.assertEqual(bot.methods[0].reaction, [])
+
+    def test_processing_error_clears_the_reaction_before_the_message(self):
+        job = self.job(
+            raw_output=None,
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+            processing_error="handler failed",
+        )
+        bot = RecordingBot()
+
+        self.deliver(job, bot)
+
+        self.assertIsInstance(bot.methods[0], SetMessageReaction)
+        self.assertEqual(bot.methods[0].reaction, [])
+        self.assertIsInstance(bot.methods[1], SendMessage)
+        self.assertEqual(bot.methods[1].text, "handler failed")
+
+    def test_processing_error_without_ack_skips_the_cleanup(self):
+        job = self.job(
+            ack=False,
+            raw_output=None,
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+            processing_error="handler failed",
+        )
+        bot = RecordingBot()
+
+        self.deliver(job, bot)
+
+        self.assertEqual(len(bot.methods), 1)
+        self.assertIsInstance(bot.methods[0], SendMessage)
+
+    @override_settings(TELEGRAM_ACK_REACTION="")
+    def test_disabled_ack_skips_the_cleanup(self):
+        job = self.processed_job([])
+
+        outputs.store_result(job, [])
+        job.refresh_from_db()
+
+        self.assertEqual(job.raw_output, [])
+
+    def test_transient_cleanup_failure_is_retried_without_repeating_output(self):
+        message = SendMessage(chat_id=123, text="hi")
+        job = self.processed_job([message])
+        failing = RecordingBot(fail_on=2)
+
+        self.deliver(job, failing)
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 1)
+        self.assertEqual(job.delivery_attempt_count, 1)
+        self.assertIsNone(job.delivery_finished_at)
+        self.assertTrue(Schedule.objects.filter(schedule_type=Schedule.ONCE).exists())
+
+        Job.objects.filter(pk=job.pk).update(
+            delivery_next_retry_at=timezone.now() - timedelta(seconds=1)
+        )
+        retry = RecordingBot()
+        self.deliver(job, retry)
+
+        self.assertEqual(len(retry.methods), 1)
+        self.assertIsInstance(retry.methods[0], SetMessageReaction)
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    def test_deleted_message_makes_the_cleanup_a_no_op(self):
+        method = SetMessageReaction(chat_id=123, message_id=456, reaction=[])
+        job = self.processed_job([SendMessage(chat_id=123, text="hi")])
+        bot = RecordingBot(
+            fail_on=2,
+            error=TelegramBadRequest(method, "message to react not found"),
+        )
+
+        self.deliver(job, bot)
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertIsNotNone(job.delivery_finished_at)
+        self.assertIsNone(job.delivery_error)
+
+    def test_deleted_message_still_receives_the_processing_error(self):
+        job = self.job(
+            raw_output=None,
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+            processing_error="handler failed",
+        )
+        bot = RecordingBot(
+            fail_on=1,
+            error=TelegramBadRequest(
+                SetMessageReaction(chat_id=123, message_id=456),
+                "message to react not found",
+            ),
+        )
+
+        self.deliver(job, bot)
+
+        self.assertEqual(len(bot.methods), 2)
+        self.assertIsInstance(bot.methods[1], SendMessage)
+        job.refresh_from_db()
+        self.assertIsNotNone(job.delivery_finished_at)
+
+
+class AckWorkerIntegrationTests(AckTestCase):
+    def test_ack_chain_then_processing_uses_the_stored_state(self):
+        seen: list[int] = []
+        job = self.job(ack=False, raw_input=[])
+
+        class _Sub(Worker):
+            def process(self, *, bot_id, updates):
+                seen.append(bot_id)
+                return [], None
+
+        with patch(
+            "django_telegram_q2.telegram.tasks.run_bot",
+            side_effect=fake_run_bot(RecordingBot()),
+        ):
+            telegram_ack(job.pk)
+        _Sub().run(job_pk=job.pk)
+
+        self.assertEqual(seen, [self.bot.pk])
+        job.refresh_from_db()
+        self.assertIsNotNone(job.processing_finished_at)
+        # The service reaction stays until delivery completes.
+        self.assertEqual(len(job.raw_output), 1)
+        self.assertEqual(job.raw_output[0]["method"], "setMessageReaction")
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_failed_ack_attempt_does_not_block_processing(self, run_bot):
+        run_bot.side_effect = TelegramServerError(
+            SetMessageReaction(chat_id=123, message_id=456),
+            "api down",
+        )
+        seen: list[int] = []
+        job = self.job(ack=False, raw_input=[])
+
+        class _Sub(Worker):
+            def process(self, *, bot_id, updates):
+                seen.append(bot_id)
+                return [], None
+
+        telegram_ack(job.pk)
+        _Sub().run(job_pk=job.pk)
+
+        self.assertEqual(seen, [self.bot.pk])
+        job.refresh_from_db()
+        self.assertIsNotNone(job.processing_finished_at)
+
+    def test_processing_waits_until_the_poll_recovered_the_chain(self):
+        seen: list[int] = []
+        job = self.job(ack=False)
+
+        class _Sub(Worker):
+            def process(self, *, bot_id, updates):
+                seen.append(bot_id)
+                return [], None
+
+        _Sub().run(job_pk=job.pk)
+        self.assertEqual(seen, [])
+
+        with (
+            patch("django_telegram_q2.telegram.worker.enqueue_ack_chain") as mock_chain,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            _Sub().run()
+
+        mock_chain.assert_called_once_with(job.pk)
+
+        with patch(
+            "django_telegram_q2.telegram.tasks.run_bot",
+            side_effect=fake_run_bot(RecordingBot()),
+        ):
+            telegram_ack(job.pk)
+        _Sub().run(job_pk=job.pk)
+
+        self.assertEqual(seen, [self.bot.pk])
