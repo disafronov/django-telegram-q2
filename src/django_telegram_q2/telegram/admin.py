@@ -4,7 +4,7 @@ from typing import Any
 from django.conf import settings
 from django.contrib import admin, messages
 from django.db import transaction
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 from django.http import HttpRequest
 from django.utils import timezone
 from django.utils.text import Truncator
@@ -21,6 +21,77 @@ def preview_text(value: str | None) -> str:
     if not value:
         return ""
     return Truncator(value).chars(JOB_PREVIEW_LENGTH)
+
+
+def _subscribers(pks: list[int]) -> set[tuple[int, int, int]]:
+    """Return the subscriber keys of the selected Jobs."""
+    if not pks:
+        return set()
+    return set(
+        Job.objects.filter(pk__in=pks).values_list("bot_id", "chat_id", "user_id")
+    )
+
+
+def _lock_subscriber_jobs(
+    subscribers: set[tuple[int, int, int]],
+) -> dict[int, Job]:
+    """Lock every Job of the given subscribers and return them by pk.
+
+    Locking the whole subscriber sequence serializes an admin reset with
+    concurrent stage claims and Job creation, so the state checked under the
+    lock cannot change before the reset commits. The newest Job is locked
+    again after the first snapshot: Job creation takes that lock too, so no
+    new Job can appear for the subscriber while the admin transaction runs.
+    """
+    if not subscribers:
+        return {}
+
+    condition = Q()
+    for bot_id, chat_id, user_id in subscribers:
+        condition |= Q(bot_id=bot_id, chat_id=chat_id, user_id=user_id)
+
+    locked = {
+        job.pk: job
+        for job in Job.objects.select_for_update(of=("self",))
+        .filter(condition)
+        .order_by("created_at", "id")
+    }
+
+    for bot_id, chat_id, user_id in sorted(subscribers):
+        Job.objects.select_for_update(of=("self",)).filter(
+            bot_id=bot_id,
+            chat_id=chat_id,
+            user_id=user_id,
+        ).order_by("-created_at", "-id").values_list("pk", flat=True).first()
+
+    return locked
+
+
+def _stage_is_active(
+    job: Job,
+    *,
+    processing: bool,
+    delivery: bool,
+) -> bool:
+    """Return whether a requested stage still holds an open claim.
+
+    ``*_started_at`` without ``*_finished_at`` means the stage is claimed (or
+    crashed and not yet recovered as stale). Resetting such a Job would erase
+    a running claim and let a second worker start the same stage.
+    """
+    if (
+        processing
+        and job.processing_started_at is not None
+        and job.processing_finished_at is None
+    ):
+        return True
+    if (
+        delivery
+        and job.delivery_started_at is not None
+        and job.delivery_finished_at is None
+    ):
+        return True
+    return False
 
 
 class BotAdminForm(AdminModelForm):
@@ -213,35 +284,56 @@ class JobAdmin(admin.ModelAdmin):
     ) -> None:
         """Reopen selected Jobs for processing without bypassing FIFO.
 
-        Q2 tasks are enqueued for every selected pk, but the readiness
-        predicate admits only the earliest reopened Job of each subscriber;
-        the rest are picked up by the advancement hand-off or the periodic
-        task. Reopening a historical Job whose later Jobs already finished
-        does not reorder those Jobs: they stay finished, and only later
-        unfinished Jobs wait for it.
+        The subscriber's whole Job sequence is locked while each Job is
+        checked and reset, so a concurrent claim cannot commit between the
+        check and the update. A Job with an active processing or delivery
+        claim is skipped, and its attachments are kept. Q2 tasks are enqueued
+        only for reopened Jobs; the readiness predicate still admits only the
+        earliest reopened Job of each subscriber.
+
+        Reopening a historical Job whose later Jobs already finished does not
+        reorder those Jobs: they stay finished, and only later unfinished Jobs
+        wait for it.
         """
         pks = list(queryset.values_list("pk", flat=True))
+        reopen_pks: list[int] = []
+        skipped = 0
+        reopened = 0
         with transaction.atomic():
-            JobAttachment.objects.filter(job_id__in=pks).delete()
-            count = Job.objects.filter(pk__in=pks).update(
-                processing_started_at=None,
-                processing_finished_at=None,
-                raw_output=None,
-                delivery_cursor=0,
-                delivery_attempt_count=0,
-                delivery_next_retry_at=None,
-                processing_error=None,
-                delivery_error=None,
-                delivery_started_at=None,
-                delivery_finished_at=None,
-                updated_at=timezone.now(),
-            )
-        for pk in pks:
+            locked = _lock_subscriber_jobs(_subscribers(pks))
+            for pk in pks:
+                job = locked.get(pk)
+                if job is None or _stage_is_active(
+                    job,
+                    processing=True,
+                    delivery=True,
+                ):
+                    skipped += 1
+                    continue
+                reopen_pks.append(pk)
+
+            if reopen_pks:
+                JobAttachment.objects.filter(job_id__in=reopen_pks).delete()
+                reopened = Job.objects.filter(pk__in=reopen_pks).update(
+                    processing_started_at=None,
+                    processing_finished_at=None,
+                    raw_output=None,
+                    delivery_cursor=0,
+                    delivery_attempt_count=0,
+                    delivery_next_retry_at=None,
+                    processing_error=None,
+                    delivery_error=None,
+                    delivery_started_at=None,
+                    delivery_finished_at=None,
+                    updated_at=timezone.now(),
+                )
+        for pk in reopen_pks:
             async_task(settings.Q2_PROCESSING_FUNC, pk)
         self.message_user(
             request,
-            f"Retrying {count} job(s) for processing.",
-            level=messages.SUCCESS,
+            f"Reopened {reopened} job(s) for processing; skipped {skipped} "
+            "job(s) with an active stage or a concurrent change.",
+            level=messages.SUCCESS if reopened else messages.WARNING,
         )
 
     @admin.action(description="Retry selected delivery jobs")
@@ -253,24 +345,44 @@ class JobAdmin(admin.ModelAdmin):
         """Reopen selected Jobs for delivery without bypassing FIFO.
 
         The cursor, attachments, and subscriber identifiers are preserved.
-        The enqueued tasks still pass through ``ready_for_delivery()``, so a
-        Job whose earlier sibling is unfinished waits for its turn.
+        The subscriber's Job sequence is locked while each Job is checked and
+        reset; a Job with an active delivery claim is skipped. The enqueued
+        tasks still pass through ``ready_for_delivery()``, so a Job whose
+        earlier sibling is unfinished waits for its turn.
         """
         pks = list(queryset.values_list("pk", flat=True))
-        count = Job.objects.filter(pk__in=pks).update(
-            delivery_started_at=None,
-            delivery_finished_at=None,
-            delivery_attempt_count=0,
-            delivery_next_retry_at=None,
-            delivery_error=None,
-            updated_at=timezone.now(),
-        )
-        for pk in pks:
+        reopen_pks: list[int] = []
+        skipped = 0
+        reopened = 0
+        with transaction.atomic():
+            locked = _lock_subscriber_jobs(_subscribers(pks))
+            for pk in pks:
+                job = locked.get(pk)
+                if job is None or _stage_is_active(
+                    job,
+                    processing=False,
+                    delivery=True,
+                ):
+                    skipped += 1
+                    continue
+                reopen_pks.append(pk)
+
+            if reopen_pks:
+                reopened = Job.objects.filter(pk__in=reopen_pks).update(
+                    delivery_started_at=None,
+                    delivery_finished_at=None,
+                    delivery_attempt_count=0,
+                    delivery_next_retry_at=None,
+                    delivery_error=None,
+                    updated_at=timezone.now(),
+                )
+        for pk in reopen_pks:
             async_task("django_telegram_q2.telegram.tasks.telegram_deliver", pk)
         self.message_user(
             request,
-            f"Retrying {count} job(s) for delivery.",
-            level=messages.SUCCESS,
+            f"Reopened {reopened} job(s) for delivery; skipped {skipped} "
+            "job(s) with an active stage or a concurrent change.",
+            level=messages.SUCCESS if reopened else messages.WARNING,
         )
 
     # Prevent create and edit; deletion follows the standard Django permission
