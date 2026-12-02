@@ -19,6 +19,7 @@ from .intake import _flush_intake, accept_telegram_update
 from .models import Bot, IntakeBuffer, Job
 from .retry import DeliveryRetryPolicy, is_transient_error, retry_after_seconds
 from .sdk import run_bot
+from .updates import stored_callback_query
 
 logger = logging.getLogger(__name__)
 
@@ -285,9 +286,25 @@ def telegram_ack(job_id: int) -> None:
             logger.debug("telegram_ack: job %d already acknowledged", job_id)
             return
 
+        callback_query = stored_callback_query(job.raw_input)
         reaction = getattr(settings, "TELEGRAM_ACK_REACTION", "")
         message_id = job.message_id
-        if reaction and message_id is not None and job.delivery_finished_at is None:
+        if callback_query is not None:
+            try:
+                run_bot(
+                    job.bot.telegram_api_token,
+                    lambda telegram_bot: telegram_bot.answer_callback_query(
+                        callback_query_id=callback_query.id,
+                    ),
+                )
+            except Exception as exc:
+                logger.error(
+                    "telegram_ack: job %d failed: %s",
+                    job_id,
+                    exc,
+                    exc_info=settings.DEBUG,
+                )
+        elif reaction and message_id is not None and job.delivery_finished_at is None:
             try:
                 run_bot(
                     job.bot.telegram_api_token,
