@@ -888,15 +888,8 @@ class ConcurrentIntakeTests(TransactionTestCase):
                         include_api_method_name=False,
                     ),
                 ]
-                locked.last_message_ts = int(timezone.now().timestamp())
                 locked.last_received_at = timezone.now()
-                locked.save(
-                    update_fields=[
-                        "updates",
-                        "last_message_ts",
-                        "last_received_at",
-                    ]
-                )
+                locked.save(update_fields=["updates", "last_received_at"])
                 entered.set()
                 release.wait(10)
 

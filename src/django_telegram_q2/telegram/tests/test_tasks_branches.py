@@ -1132,7 +1132,7 @@ class IntakeFlushTests(TestCase):
             bot=self.bot,
             chat_id="123",
             updates=[update_payload(make_update(1, text="fresh"))],
-            last_message_ts=int(now.timestamp()),
+            last_message_ts=1700000000,
             last_received_at=now,
         )
 
@@ -1214,7 +1214,7 @@ class IntakeFlushTests(TestCase):
             bot=self.bot,
             chat_id="123",
             updates=[update_payload(make_update(1, text="fresh"))],
-            last_message_ts=int(timezone.now().timestamp()),
+            last_message_ts=1700000000,
             last_received_at=timezone.now(),
         )
 
@@ -1239,7 +1239,7 @@ class IntakeFlushTests(TestCase):
         # Simulate an append committed by a concurrent intake after this flush
         # read the row but before it acquired the lock.
         fresh = IntakeBuffer.objects.get(pk=buffer.pk)
-        fresh.last_message_ts = int(timezone.now().timestamp())
+        # The Telegram timestamp stays old; the fresh acceptance time must win.
         fresh.last_received_at = timezone.now()
 
         from ..tasks import _flush_due_buffer
@@ -1267,7 +1267,7 @@ class IntakeFlushTests(TestCase):
             last_received_at=old,
         )
         fresh = IntakeBuffer.objects.get(pk=buffer.pk)
-        fresh.last_message_ts = int(timezone.now().timestamp())
+        # The Telegram timestamp stays old; the fresh acceptance time must win.
         fresh.last_received_at = timezone.now()
 
         from ..tasks import telegram_flush_intake_buffers

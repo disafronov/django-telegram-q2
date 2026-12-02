@@ -1,7 +1,6 @@
 import os
 import secrets
 from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
 from typing import Any
 
 from django.core.exceptions import ValidationError
@@ -572,11 +571,13 @@ class IntakeBuffer(models.Model):
     # JSON-compatible aiogram Update payloads, in arrival order.
     updates = models.JSONField(default=list)
     message_count = models.PositiveIntegerField(default=1)
-    # Telegram message time of the most recently appended update. It is the
-    # single source of the grouping boundary and flush readiness.
+    # Telegram message time of the most recently appended update. It is kept
+    # for observability and never decides a debounce boundary: delayed delivery
+    # must not close a buffer early.
     last_message_ts = models.PositiveBigIntegerField()
-    # Local acceptance time, informational only: it never decides a boundary,
-    # so polling batches and webhook delivery share the same semantics.
+    # Local acceptance time, recorded under the subscriber's buffer lock. It
+    # is the single source of the grouping boundary, the delayed flush
+    # schedule, and flush readiness.
     last_received_at = models.DateTimeField()
     flushed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -599,18 +600,17 @@ class IntakeBuffer(models.Model):
         return f"IntakeBuffer #{self.pk} [{self.bot.name}] #{self.chat_id}"
 
     def is_due(self, now: datetime) -> bool:
-        """Return whether the owning bot's debounce window has elapsed.
+        """Return whether the owning bot's silence window has elapsed.
 
-        The Telegram message timestamp is the single source of the grouping
-        boundary: intake compares the same timestamp, and the flush tasks ask
-        this method after they locked the row and re-read its current value.
-        Using the message clock makes grouping independent of the transport and
-        of getUpdates batch boundaries. The bot's configuration is read from
-        the related row, so a settings change applies to an already open buffer
-        without losing its events.
+        ``last_received_at`` is the single source of the boundary: intake
+        compares the same value, and the flush tasks ask this method after they
+        locked the row and re-read its current value. The Telegram message
+        timestamp is informational only, so a delayed event cannot close a
+        buffer early. The bot's configuration is read from the related row, so
+        a settings change applies to an already open buffer without losing its
+        events.
         """
-        deadline = datetime.fromtimestamp(
-            self.last_message_ts,
-            tz=dt_timezone.utc,
-        ) + timedelta(seconds=self.bot.intake_debounce_seconds)
-        return now > deadline
+        deadline = self.last_received_at + timedelta(
+            seconds=self.bot.intake_debounce_seconds
+        )
+        return now >= deadline
