@@ -289,7 +289,30 @@ deliberate about failure:
   only after `getMe` succeeds for the new token.
 
 The identity is read-only in the Django admin. There is no separate periodic
-identity task; the existing `telegram_setup` schedule refreshes it.
+identity task; the existing `telegram_setup` schedule refreshes it. No Bot row
+lock is held while `getMe` or a webhook API call runs, and neither transport
+locks the shared Bot row to accept events, so subscribers of one bot stay
+independent.
+
+**Token replacement.** Changing `telegram_api_token` clears
+`telegram_usernames` in `Bot.save()`, so no event is accepted until the new
+identity was fetched. Identity and webhook state are written only while the
+token that produced them is still current: a `getMe` call, a webhook health
+check, or a webhook registration that started before the change never records
+its result as state of the new token. Everything else is kept: the poll
+`telegram_update_offset`, `webhook_secret`, the update receipts, and the
+existing Jobs and intake buffers.
+
+That is the intended behaviour when the token of the *same* Telegram bot is
+rotated: the update queue, the receipts, and the pending Jobs still belong to
+that bot, and the next `telegram_setup` cycle re-registers the webhook with the
+new token. Replacing the token with the token of a *different* bot is not
+distinguished at runtime, because the package stores no Telegram bot id. The
+previous bot's offset and receipts then remain and can delay or suppress events
+of the new bot, so such a replacement should be done as a new `Bot` row, or the
+operator should clear `telegram_update_offset` and the bot's
+`TelegramUpdateReceipt` rows while no pipeline rows are pending. The package
+does not delete them automatically.
 
 ### Per-subscriber FIFO sequences
 

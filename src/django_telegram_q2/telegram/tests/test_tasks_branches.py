@@ -15,7 +15,12 @@ from django.utils import timezone
 
 from ..intake import accept_telegram_update
 from ..models import Bot, IntakeBuffer, Job, TelegramUpdateReceipt
-from ..tasks import telegram_ack, telegram_ingest, telegram_setup
+from ..tasks import (
+    refresh_bot_identity,
+    telegram_ack,
+    telegram_ingest,
+    telegram_setup,
+)
 
 _TOKEN = "123456:ABC-DEF1234abcdef"
 _OTHER_TOKEN = "654321:ZYX-WVU9876fedcba"
@@ -627,6 +632,99 @@ class WebhookManagementTests(TestCase):
         self.bot.refresh_from_db()
         self.assertEqual(self.bot.telegram_usernames, [])
         logger.warning.assert_called()
+
+    @patch("django_telegram_q2.telegram.tasks.fetch_bot_usernames")
+    def test_identity_from_a_replaced_token_is_discarded(self, fetch_usernames):
+        self.bot.telegram_usernames = []
+        self.bot.save()
+
+        def replace_token(*_args, **_kwargs):
+            Bot.objects.filter(pk=self.bot.pk).update(
+                telegram_api_token=_OTHER_TOKEN,
+                telegram_usernames=[],
+            )
+            return ["StaleBot"]
+
+        fetch_usernames.side_effect = replace_token
+
+        self.assertFalse(refresh_bot_identity(self.bot))
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_usernames, [])
+
+    @override_settings(BASE_URL="https://example.com")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_webhook_state_is_not_written_after_a_token_change(self, run_bot):
+        self.bot.webhook_enabled_at = None
+        self.bot.save()
+        calls: list[str] = []
+
+        def replace_token(token, _action):
+            calls.append(token)
+            if len(calls) == 1:
+                return ("WebhookBot",)
+            if len(calls) == 2:
+                # The token changes while getWebhookInfo is in flight.
+                Bot.objects.filter(pk=self.bot.pk).update(
+                    telegram_api_token=_OTHER_TOKEN
+                )
+                return make_webhook_info(url="", pending=0)
+            return True
+
+        run_bot.side_effect = replace_token
+
+        telegram_setup()
+
+        self.bot.refresh_from_db()
+        self.assertIsNone(self.bot.webhook_enabled_at)
+        self.assertIsNone(self.bot.webhook_disabled_at)
+        self.assertEqual(calls, [_TOKEN, _TOKEN, _TOKEN])
+
+    @override_settings(BASE_URL="https://example.com")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_webhook_fallback_state_is_not_written_after_a_token_change(
+        self,
+        run_bot,
+    ):
+        self.bot.webhook_enabled_at = None
+        self.bot.save()
+        calls: list[str] = []
+
+        def replace_token(token, action):
+            calls.append(token)
+            if len(calls) == 1:
+                return ("WebhookBot",)
+            if len(calls) == 2:
+                return make_webhook_info(url="")
+            if len(calls) == 3:
+                raise TelegramAPIError(GetUpdates(), "API down")
+            # The token changes while deleteWebhook is in flight.
+            Bot.objects.filter(pk=self.bot.pk).update(telegram_api_token=_OTHER_TOKEN)
+            return True
+
+        run_bot.side_effect = replace_token
+
+        telegram_setup()
+
+        self.bot.refresh_from_db()
+        self.assertIsNone(self.bot.webhook_disabled_at)
+        self.assertEqual(len(calls), 4)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_disabled_bot_state_is_not_written_after_a_token_change(self, run_bot):
+        self.bot.enabled = False
+        self.bot.webhook_enabled_at = self.now
+        self.bot.save()
+
+        def replace_token(token, _action):
+            Bot.objects.filter(pk=self.bot.pk).update(telegram_api_token=_OTHER_TOKEN)
+            return True
+
+        run_bot.side_effect = replace_token
+
+        telegram_setup()
+
+        self.bot.refresh_from_db()
+        self.assertIsNotNone(self.bot.webhook_enabled_at)
 
     @override_settings(BASE_URL="https://example.com")
     @patch("aiogram.Bot.get_webhook_info", autospec=True)
