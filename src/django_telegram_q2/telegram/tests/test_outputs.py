@@ -214,7 +214,17 @@ class SerializeMethodsTests(AttachmentTestCase):
 class StoreResultDatabaseTests(AttachmentTestCase):
     def test_stores_output_and_attachments(self):
         self.job.delivery_cursor = 2
-        self.job.save(update_fields=["delivery_cursor"])
+        self.job.delivery_attempt_count = 3
+        self.job.delivery_next_retry_at = timezone.now()
+        self.job.delivery_error = "temporary"
+        self.job.save(
+            update_fields=[
+                "delivery_cursor",
+                "delivery_attempt_count",
+                "delivery_next_retry_at",
+                "delivery_error",
+            ]
+        )
         outputs.store_result(
             self.job,
             [
@@ -235,6 +245,9 @@ class StoreResultDatabaseTests(AttachmentTestCase):
             ],
         )
         self.assertEqual(self.job.delivery_cursor, 0)
+        self.assertEqual(self.job.delivery_attempt_count, 0)
+        self.assertIsNone(self.job.delivery_next_retry_at)
+        self.assertIsNone(self.job.delivery_error)
         self.assertIsNotNone(self.job.processing_finished_at)
         self.assertIsNone(self.job.processing_error)
 
@@ -322,8 +335,18 @@ class StoreResultDatabaseTests(AttachmentTestCase):
         self.job.raw_output = [method_payload(SendMessage(chat_id=1, text="old"))]
         self.job.processing_finished_at = timezone.now()
         self.job.delivery_cursor = 1
+        self.job.delivery_attempt_count = 2
+        self.job.delivery_next_retry_at = timezone.now()
+        self.job.delivery_error = "temporary"
         self.job.save(
-            update_fields=["raw_output", "processing_finished_at", "delivery_cursor"]
+            update_fields=[
+                "raw_output",
+                "processing_finished_at",
+                "delivery_cursor",
+                "delivery_attempt_count",
+                "delivery_next_retry_at",
+                "delivery_error",
+            ]
         )
 
         outputs.store_error(self.job, "failed with 123456:AAAAAAAAAAAAAAAAAAAA")
@@ -331,6 +354,9 @@ class StoreResultDatabaseTests(AttachmentTestCase):
         self.job.refresh_from_db()
         self.assertIsNone(self.job.raw_output)
         self.assertEqual(self.job.delivery_cursor, 0)
+        self.assertEqual(self.job.delivery_attempt_count, 0)
+        self.assertIsNone(self.job.delivery_next_retry_at)
+        self.assertIsNone(self.job.delivery_error)
         self.assertFalse(JobAttachment.objects.filter(job=self.job).exists())
         self.assertIn("***", self.job.processing_error)
         self.assertIsNotNone(self.job.processing_finished_at)

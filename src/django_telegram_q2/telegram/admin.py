@@ -155,6 +155,8 @@ class JobAdmin(admin.ModelAdmin):
                     "delivery_started_at",
                     "delivery_finished_at",
                     "delivery_cursor",
+                    "delivery_attempt_count",
+                    "delivery_next_retry_at",
                 ),
             },
         ),
@@ -174,6 +176,8 @@ class JobAdmin(admin.ModelAdmin):
         "delivery_started_at",
         "delivery_finished_at",
         "delivery_cursor",
+        "delivery_attempt_count",
+        "delivery_next_retry_at",
         "updated_at",
         "created_at",
     )
@@ -212,6 +216,8 @@ class JobAdmin(admin.ModelAdmin):
                 processing_finished_at=None,
                 raw_output=None,
                 delivery_cursor=0,
+                delivery_attempt_count=0,
+                delivery_next_retry_at=None,
                 processing_error=None,
                 delivery_error=None,
                 delivery_started_at=None,
@@ -236,6 +242,8 @@ class JobAdmin(admin.ModelAdmin):
         count = Job.objects.filter(pk__in=pks).update(
             delivery_started_at=None,
             delivery_finished_at=None,
+            delivery_attempt_count=0,
+            delivery_next_retry_at=None,
             delivery_error=None,
             updated_at=timezone.now(),
         )

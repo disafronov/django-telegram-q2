@@ -6,6 +6,7 @@ from typing import Any
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 from ..common.fields import EncryptedCharField
 from .storage import get_attachment_storage, get_attachment_storage_alias
@@ -28,11 +29,15 @@ class JobQuerySet(models.QuerySet["Job"]):
         )
 
     def stale_delivery(self, cutoff: datetime) -> "JobQuerySet":
-        """Delivery started but not finished — candidates for re-queue."""
+        """Delivery started but not finished — candidates for re-queue.
+
+        A recorded ``delivery_error`` does not make a claim terminal: a retry
+        attempt can crash while the error from the previous temporary failure
+        is still stored, and that claim must still be released.
+        """
         return self.filter(
             delivery_started_at__lt=cutoff,
             delivery_finished_at__isnull=True,
-            delivery_error__isnull=True,
         )
 
     def ready_for_processing(self) -> "JobQuerySet":
@@ -43,13 +48,26 @@ class JobQuerySet(models.QuerySet["Job"]):
             processing_error__isnull=True,
         )
 
-    def ready_for_delivery(self) -> "JobQuerySet":
-        """Jobs with processing output ready to be sent to the user."""
-        return self.filter(
-            processing_finished_at__isnull=False,
-            delivery_started_at__isnull=True,
-            delivery_finished_at__isnull=True,
-        ).exclude(raw_output__isnull=True, processing_error__isnull=True)
+    def ready_for_delivery(self, at: datetime | None = None) -> "JobQuerySet":
+        """Jobs with processing output ready to be sent to the user.
+
+        A Job whose next delivery attempt is scheduled in the future is not
+        ready, so scheduled retries, poll-driven delivery, and stale recovery
+        all observe the same availability rule.
+        """
+        now = at or timezone.now()
+        return (
+            self.filter(
+                processing_finished_at__isnull=False,
+                delivery_started_at__isnull=True,
+                delivery_finished_at__isnull=True,
+            )
+            .filter(
+                models.Q(delivery_next_retry_at__isnull=True)
+                | models.Q(delivery_next_retry_at__lte=now)
+            )
+            .exclude(raw_output__isnull=True, processing_error__isnull=True)
+        )
 
 
 class Bot(models.Model):
@@ -120,6 +138,13 @@ class Job(models.Model):
     # JSON list of serialized aiogram TelegramMethod payloads; [] is success.
     raw_output = models.JSONField(null=True, blank=True)
     delivery_cursor = models.PositiveIntegerField(default=0)
+    # Failed delivery attempts recorded for the operation at delivery_cursor.
+    # Reset by a confirmed operation, a manual retry, or a new processing
+    # result; a terminal failure keeps the value for the admin.
+    delivery_attempt_count = models.PositiveIntegerField(default=0)
+    # Earliest time the next delivery attempt may run; NULL means no retry is
+    # scheduled. ready_for_delivery() enforces it for every selection path.
+    delivery_next_retry_at = models.DateTimeField(null=True, blank=True)
     processing_error = models.TextField(null=True, blank=True)
     delivery_error = models.TextField(null=True, blank=True)
 
@@ -164,7 +189,6 @@ class Job(models.Model):
                 condition=models.Q(
                     delivery_started_at__isnull=False,
                     delivery_finished_at__isnull=True,
-                    delivery_error__isnull=True,
                 ),
             ),
             models.Index(
