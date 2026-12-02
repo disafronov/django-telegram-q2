@@ -141,6 +141,7 @@ class FifoTestCase(TestCase):
             "user_id": user_id,
             "message_id": update_id,
             "raw_input": [update_payload(make_update(update_id))],
+            "ack_finished_at": self.now,
         }
         if methods is not None:
             values.update(
@@ -579,8 +580,8 @@ class AdminFifoTests(FifoTestCase):
         self.admin.message_user = MagicMock()
         self.request = MagicMock()
 
-    @patch("django_telegram_q2.telegram.admin.async_task")
-    def test_retry_processing_cannot_bypass_fifo(self, admin_async_task):
+    @patch("django_telegram_q2.telegram.admin.enqueue_ack_chain")
+    def test_retry_processing_cannot_bypass_fifo(self, admin_chain):
         earlier = self.job(update_id=10)
         later = self.job(
             update_id=11,
@@ -590,7 +591,10 @@ class AdminFifoTests(FifoTestCase):
         )
 
         self.admin.retry_jobs(self.request, Job.objects.filter(pk=later.pk))
-        admin_async_task.assert_called_once_with(settings.Q2_PROCESSING_FUNC, later.pk)
+        admin_chain.assert_called_once_with(later.pk)
+        # The queued chain runs the ACK attempt before processing; replay it
+        # here without contacting Telegram.
+        Job.objects.filter(pk=later.pk).update(ack_finished_at=timezone.now())
 
         seen: list[int] = []
         RecordingWorker(seen).run(job_pk=later.pk)
@@ -643,6 +647,8 @@ class AdminFifoTests(FifoTestCase):
         )
 
         self.admin.retry_jobs(self.request, Job.objects.filter(pk=historical.pk))
+        # The queued chain runs the ACK attempt before processing.
+        Job.objects.filter(pk=historical.pk).update(ack_finished_at=timezone.now())
 
         finished_later.refresh_from_db()
         self.assertIsNotNone(finished_later.processing_finished_at)

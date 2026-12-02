@@ -30,6 +30,10 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
   are processed and delivered in creation order through two independent
   sequences. Different subscribers, and processing versus delivery, run in
   parallel without global locks.
+- **ACK before processing.** The service reaction is a real pipeline stage: a
+  Q2 chain runs `telegram_ack` first, and `ready_for_processing()` additionally
+  requires the persisted `ack_finished_at`. A failed reaction call never blocks
+  processing, and the reaction lifecycle ends with delivery.
 - **Native aiogram events.** `Job.raw_input` and `IntakeBuffer.updates` store
   the original Telegram updates as JSON payloads produced by aiogram's own
   serializer. No custom event classes or extracted-text fallbacks are used.
@@ -73,7 +77,9 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
 
 - Python **3.11**, **3.12**, **3.13**, or **3.14**
 - Django **>= 5.2, < 6.0**
-- django-q2 **>= 1.0, < 2.0** (and its broker — Redis/ORM/…)
+- django-q2 **>= 1.11.1, < 2.0** (and its broker — Redis/ORM/…). The ACK →
+  processing chain needs `async_chain` and result saving; see
+  [ACK before processing](#ack-before-processing).
 - `cryptography` and `aiogram` 3.x (declared as dependencies)
 - **PostgreSQL recommended** for production (the pipeline relies on
   `SELECT … SKIP LOCKED`; SQLite works for local development and tests).
@@ -176,7 +182,7 @@ for the package models.
 | --- | --- |
 | `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
-| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads) or `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
+| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads) or `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
 | `JobAttachment` | Durable `BufferedInputFile` content keyed by `attach://` identifier and scoped to its `Job`; stores bytes either in a `BinaryField` or through a `FileField`/Django Storage. |
 | `IntakeBuffer` | Mutable accumulator of consecutive events before a `Job` is created; one open buffer per subscriber (`bot` + `chat_id` + `user_id`). `message_id` points at the most recently appended message, and `updates` holds the ordered JSON payload list. |
 
@@ -196,19 +202,23 @@ for queue queries.
    of the last one are appended to the open buffer and advance its `message_id`;
    otherwise the buffer is flushed into a `Job` first. The stored payload is the
    original update unchanged; grouping only appends it in arrival order.
-2. **Processing.** A `post_save` signal on the new `Job` enqueues
-   `Q2_PROCESSING_FUNC(job_pk)`. `Worker.run` restores the stored payloads into
-   native `aiogram.types.Update` objects, calls your `process()`, serializes the
-   returned `TelegramMethod` list and attachments, and only then persists
-   `processing_finished_at`; a second signal enqueues `telegram_deliver` and the
-   next processing-ready Job of the same subscriber. A serialization failure is
-   stored as `processing_error`, so no delivery of a partially written result
-   occurs.
+2. **ACK → processing.** A `post_save` signal on the new `Job` enqueues one Q2
+   chain — `telegram_ack(job_pk)` followed by `Q2_PROCESSING_FUNC(job_pk)` —
+   from `transaction.on_commit()`. Processing starts only after the ACK
+   attempt returned, and `Worker.run` additionally refuses any Job whose
+   `ack_finished_at` is still empty. `Worker.run` restores the stored payloads
+   into native `aiogram.types.Update` objects, calls your `process()`,
+   serializes the returned `TelegramMethod` list and attachments, and only then
+   persists `processing_finished_at`; a second signal enqueues
+   `telegram_deliver` and the next processing-ready Job of the same subscriber.
+   A serialization failure is stored as `processing_error`, so no delivery of a
+   partially written result occurs.
 3. **Delivery.** `telegram_deliver` restores the stored methods and their
    `BufferedInputFile` attachments, then executes them sequentially through
    `run_bot()`. After each confirmed Telegram call it advances
-   `Job.delivery_cursor`. If the `processing_error` path is active, it sends
-   the error as a plain message instead. Temporary Bot API failures
+   `Job.delivery_cursor`. If the `processing_error` path is active, it removes
+   the service reaction and sends the error as a plain message instead.
+   Temporary Bot API failures
    (`TelegramRetryAfter`, `TelegramNetworkError`, `TelegramServerError`) are
    retried with exponential backoff: the failed-attempt counter and the next
    retry time are stored on the Job, and a one-off Q2 `Schedule.ONCE` re-runs
@@ -290,6 +300,64 @@ SQLite used by the default test run ignores `select_for_update()`, so the
 ordering tests prove predicate and hand-off logic, not row-level concurrency.
 Concurrent-claim behavior is provided by PostgreSQL, where the locks and
 `SKIP LOCKED` are effective.
+
+### ACK before processing
+
+Creating a Job schedules **one** django-q2 chain, from
+`transaction.on_commit()`:
+
+```text
+telegram_ack(job_pk)  ->  Q2_PROCESSING_FUNC(job_pk)
+```
+
+django-q2 enqueues the next chain element from its monitor after the previous
+task result is saved, so processing is queued only after the ACK attempt
+returned. This requires `Q_CLUSTER["save_limit"] >= 0` (the default) and tasks
+enqueued without `save=False`: with a negative save limit, django-q2 skips
+saving a successful result and therefore never enqueues the next chain element.
+The package requires django-q2 `>= 1.11.1`, the version whose chain
+implementation and result saving are covered by its tests.
+
+The chain is a scheduling aid, not the guarantee.
+`JobQuerySet.ready_for_processing()` requires
+`ack_finished_at IS NOT NULL`, and that predicate is shared by direct
+`job_pk` calls, the periodic processing poll, FIFO hand-off, stale-claim
+recovery, and the admin retry action. A chain that is lost, duplicated, or
+reordered can therefore delay processing, but never let it bypass the ACK.
+
+`Job.ack_finished_at` records that the **attempt** finished, whatever its
+outcome:
+
+- the reaction was set;
+- the Bot API call failed (logged, not raised);
+- `TELEGRAM_ACK_REACTION` is empty, so ACK is disabled;
+- the Job has no `message_id` to react to;
+- the reaction was already cleaned up after delivery, so a stale ACK task must
+  not revive it.
+
+There is no ACK attempt counter, no ACK error field, and no separate ACK queue:
+one auxiliary attempt per Job is enough, and business processing never depends
+on Telegram accepting the reaction.
+
+The ACK task locks the Job row with `select_for_update(skip_locked=True)` before
+touching the message. A duplicate or concurrent execution finds the row already
+claimed or already acknowledged and does nothing, so one Job gets at most one
+reaction call. The row stays locked while the Bot API call runs; that is a
+single short auxiliary request. A concurrent claim skips the row through the
+existing `SKIP LOCKED` rule, and an admin retry waits for the ACK transaction
+like for any other open claim. Intake of the *same* subscriber also briefly
+waits when it flushes a buffer that must lock the newest Job, so the price of
+the exclusivity is one resolved Bot API call per subscriber, not a global
+lock.
+
+**Recovery.** If a chain is lost (for example, the worker died between
+executing the ACK task and saving its result), the periodic processing poll
+re-plans the chain for every `Job.objects.awaiting_ack()` row. Only the
+processing head of each subscriber queue is returned: a later Job cannot be
+processed before the head anyway, and this keeps recovery from enqueueing one
+chain per pending Job on every poll. A re-planned chain runs the ACK attempt
+again only when `ack_finished_at` is still empty; a Job whose ACK already
+finished is handed to processing without repeating it.
 
 `telegram_setup`, `telegram_ingest`, `telegram_deliver`,
 `telegram_flush_intake_buffers` and your processing function are all managed
@@ -490,6 +558,48 @@ the next operation. On a temporary error the sequence stops, the confirmed
 progress is kept, and the retry policy below decides whether to schedule
 another attempt.
 
+### Service reaction cleanup
+
+The service reaction must not outlive the Job when the application did not
+install its own reaction. The cleanup is a regular delivery operation, appended
+to `Job.raw_output` when the result is persisted, so it is durable,
+cursor-tracked, retried like any other operation, and subject to the same FIFO
+and terminal-failure rules. There is no separate cleanup step that could be lost
+between a finished delivery and the removal.
+
+The rules, applied to the source message identified by `Job.chat_id` and
+`Job.message_id`:
+
+- the application returns a reaction **set** on the source message — its
+  reaction is preserved and no cleanup is added;
+- the application returns an explicit reaction **removal** on the source
+  message — it is executed as is and no duplicate cleanup is added;
+- the application returns no reaction operation for the source message,
+  including an empty operation list — a `SetMessageReaction` with an empty
+  reaction is appended, which removes the service reaction;
+- reactions on other messages (`chat_id` / `message_id` differ) are ordinary
+  application output and never count as a replacement for the service reaction;
+- a `processing_error` Job sends the error message instead of stored
+  operations, so the reaction is removed in the same delivery attempt, before
+  the error message is sent;
+- with `TELEGRAM_ACK_REACTION` empty no cleanup is added: the package never
+  removes a reaction it was not configured to set. A reaction left over from
+  an earlier configuration change is not removed automatically.
+
+A removed source message cannot keep a reaction, so a permanent Bot API
+rejection (`TelegramBadRequest`) of a reaction removal is treated as a no-op:
+delivery is not failed because the message no longer exists.
+
+**Terminal failure and the reaction.** "Guaranteed cleanup" and the existing
+terminal-failure semantics are in tension: a terminal delivery error stops the
+sequence, marks the delivery stage finished, and lets later Jobs proceed. If the
+failure happens before the cleanup operation, or if the cleanup operation
+itself fails terminally, the service reaction can remain on the message. This
+release keeps the agreed architecture and does not invent a new retry class:
+the cursor is preserved, so Django Admin "retry delivery" resumes exactly at the
+cleanup operation (or at the failed application operation before it). A periodic
+reaction-reconciliation task is intentionally not added.
+
 ### Automatic delivery retries
 
 Only documented temporary Bot API errors are retried: `TelegramRetryAfter`,
@@ -610,7 +720,10 @@ events instead of extracted prompt text.
 - `IntakeBuffer.text` is replaced by `IntakeBuffer.updates`, an equivalent
   ordered JSON list.
 - `Job.raw_output` is now a `JSONField` containing serialized
-  `TelegramMethod` payloads; `[]` means a successful result with no operations.
+  `TelegramMethod` payloads; `[]` means a successful result with no
+  application operations. When the service ACK reaction is enabled and the
+  application does not react to the source message itself, the package appends
+  the reaction removal to this list.
 - `Job.reply_target` is renamed to `Job.chat_id` and is a native
   `BigIntegerField`; `Job.reply_to_message_id` is renamed to `Job.message_id`.
   `Job.user_id` and `IntakeBuffer.user_id` are added, and `IntakeBuffer.chat_id`
@@ -645,6 +758,13 @@ readiness, and FIFO indexes. The migration **aborts** when `telegram_job` or
 store the sender and message identifiers and cannot be converted without
 inventing them. This is the same preparation already required by
 `0004_aiogram_update_payloads`: archive or delete those rows before migrating.
+`0009_job_ack_finished_at` adds `Job.ack_finished_at`, backfills every existing
+Job with its `created_at`, and replaces the readiness indexes with
+ACK-aware ones. Backfilling marks pre-existing Jobs as already acknowledged,
+because they never went through the ACK → processing chain: they keep their
+historical behaviour, get no new reaction, and are not blocked by the new
+readiness rule. Jobs created after the upgrade start unacknowledged; their first
+chain run sets the field.
 
 Recommended upgrade order:
 

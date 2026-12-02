@@ -9,6 +9,7 @@ from aiogram.utils.serialization import (
     deserialize_telegram_object_to_python,
 )
 from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 from pydantic import ValidationError
 
 from ..models import Bot, Job
@@ -59,6 +60,7 @@ class WorkerPollSelectRelatedTests(TestCase):
     def test_poll_select_related_is_applied(self):
         Job.objects.create(
             user_id=1,
+            ack_finished_at=timezone.now(),
             bot=self.bot,
             chat_id=1,
             raw_input=[update_payload(make_update(1, text="hi"))],
@@ -82,6 +84,7 @@ class WorkerPollSelectRelatedTests(TestCase):
     def test_poll_without_filters_selects_any_ready_job(self):
         Job.objects.create(
             user_id=1,
+            ack_finished_at=timezone.now(),
             bot=self.bot,
             chat_id=1,
             raw_input=[update_payload(make_update(1, text="hi"))],
@@ -130,6 +133,7 @@ class WorkerExtendedTests(TestCase):
     def _job(self, updates: list[dict] | None = None) -> Job:
         return Job.objects.create(
             user_id=1,
+            ack_finished_at=timezone.now(),
             bot=self.bot,
             chat_id=1,
             raw_input=(
@@ -251,6 +255,7 @@ class WorkerInputContractTests(TestCase):
         ]
         job = Job.objects.create(
             user_id=1,
+            ack_finished_at=timezone.now(),
             bot=self.bot,
             chat_id=123,
             raw_input=[update_payload(update) for update in updates],
@@ -275,6 +280,7 @@ class WorkerInputContractTests(TestCase):
     def test_deserialization_error_is_recorded_and_reraised(self):
         job = Job.objects.create(
             user_id=1,
+            ack_finished_at=timezone.now(),
             bot=self.bot,
             chat_id=123,
             raw_input=[{"update_id": 10, "message": {}}],
@@ -309,6 +315,7 @@ class WorkerResultPersistenceTests(TestCase):
     def _job(self) -> Job:
         return Job.objects.create(
             user_id=1,
+            ack_finished_at=timezone.now(),
             bot=self.bot,
             chat_id=1,
             raw_input=[update_payload(make_update(1))],
