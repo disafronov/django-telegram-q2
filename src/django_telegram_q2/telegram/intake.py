@@ -16,7 +16,7 @@ from typing import Any, Literal
 from aiogram.types import CallbackQuery, Message, Update
 from aiogram.utils.serialization import deserialize_telegram_object_to_python
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from django_q.tasks import schedule
 
@@ -96,14 +96,41 @@ def accept_telegram_update(
 def _current_bot(bot_pk: int, webhook_secret: str | None) -> Bot | None:
     """Return the Bot row as it is now, authorized by *webhook_secret* if given.
 
-    A read without a row lock keeps webhook intake parallel for the subscribers
-    of one bot; the caller runs it inside the transaction that records the
-    event, so the decision and the event share one state.
+    The row is read under a shared lock that lasts until the intake transaction
+    ends, so a token change, a disable, an identity invalidation, or a webhook
+    secret rotation cannot commit between this check and the recorded event.
+    Several intakes of one bot hold the lock together, so subscribers of the
+    same bot stay independent.
     """
+    _share_lock_bot(bot_pk)
     bots = Bot.objects.filter(pk=bot_pk, enabled=True)
     if webhook_secret is not None:
         bots = bots.filter(webhook_secret=webhook_secret)
     return bots.first()
+
+
+def _share_lock_bot(bot_pk: int) -> None:
+    """Take PostgreSQL's shared row lock on the Bot for this transaction.
+
+    ``select_for_update()`` offers only exclusive modes, so the shared lock is
+    one parameterized statement. The lock lets concurrent intakes of different
+    subscribers of one bot proceed together, while any ``UPDATE`` of the row —
+    token, identity, ``enabled``, or ``webhook_secret`` — waits until they
+    commit. That is what keeps the state check and the recorded event one
+    consistent decision.
+
+    SQLite has no row locks: its writers are serialized by the database, so the
+    consistency comes from the transaction model, not from this statement. The
+    lock is taken before the intake work and released when the transaction
+    ends; no Telegram call runs under it.
+    """
+    if connection.vendor == "postgresql":  # pragma: no cover - backend specific
+        table = connection.ops.quote_name(Bot._meta.db_table)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT id FROM {table} WHERE id = %s FOR SHARE",  # nosec B608
+                [bot_pk],
+            )
 
 
 def _plan_acceptance(

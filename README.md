@@ -815,12 +815,18 @@ follow the normal `Job` lifecycle (including any project-specific cleanup).
   nothing is accepted under a token that changed while the request was in
   flight. The Bot row is not locked while `getUpdates` runs.
 - The view rejects any request without a matching secret header with `404`. The
-  intake re-reads the Bot row inside its own transaction and re-checks the
-  secret, the enabled flag, and the identity, so a stale instance cannot accept
-  an event after a token change or an identity invalidation. When the current
-  state does not authorize the event, the view answers `503`, which makes
-  Telegram redeliver it after `telegram_setup` stored the current identity,
-  instead of confirming and losing the update.
+  intake re-reads the Bot row inside its own transaction under a PostgreSQL
+  `FOR SHARE` row lock and re-checks the secret, the enabled flag, and the
+  identity, so a stale instance cannot accept an event after a token change or
+  an identity invalidation. The lock lasts until the intake transaction ends;
+  several intakes of one bot hold it together, so subscribers stay independent,
+  while any update of the row — token, identity, `enabled`, or
+  `webhook_secret` — waits for them to commit. Authorization, the identity
+  check, and the recorded event therefore observe one state. SQLite has no row
+  locks and relies on its transaction model instead. No Telegram call runs under
+  the lock. When the current state does not authorize the event, the view
+  answers `503`, which makes Telegram redeliver it after `telegram_setup` stored
+  the current identity, instead of confirming and losing the update.
 
 ## Settings reference
 
