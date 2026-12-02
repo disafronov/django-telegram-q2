@@ -75,7 +75,10 @@ class Worker(abc.ABC):
         """Lock a specific Job only while it is ready for processing."""
         try:
             job = (
-                Job.objects.select_for_update(skip_locked=True)
+                # Lock only the Job row. Without ``of`` PostgreSQL would also
+                # lock the joined Bot row, serializing unrelated subscribers
+                # that share the bot.
+                Job.objects.select_for_update(skip_locked=True, of=("self",))
                 .ready_for_processing()
                 .select_related("bot", *self.pk_select_related)
                 .get(pk=job_pk)
@@ -92,7 +95,8 @@ class Worker(abc.ABC):
     def _poll_next_job(self) -> Job | None:
         """Find the next pending Job (poll mode)."""
         self._reset_stale_jobs()
-        qs = Job.objects.select_for_update(skip_locked=True)
+        # Only the Job row is locked; preloaded relations stay read-only.
+        qs = Job.objects.select_for_update(skip_locked=True, of=("self",))
         if self.poll_filters:
             qs = qs.filter(**self.poll_filters)
         if self.poll_select_related:
@@ -104,7 +108,7 @@ class Worker(abc.ABC):
         stale_cutoff = timezone.now() - timedelta(
             seconds=settings.Q2_PROCESSING_STALE_JOB_SECONDS
         )
-        Job.objects.select_for_update(skip_locked=True).stale_processing(
+        Job.objects.select_for_update(skip_locked=True, of=("self",)).stale_processing(
             stale_cutoff
         ).update(processing_started_at=None, updated_at=timezone.now())
 

@@ -7,6 +7,7 @@ level, so these tests are skipped there. Run them with ``DATABASE_HOST`` set.
 import threading
 import time
 from unittest import skipUnless
+from unittest.mock import patch
 
 from django.db import connection, transaction
 from django.test import TransactionTestCase
@@ -14,6 +15,8 @@ from django.utils import timezone
 
 from ..intake import _flush_intake, _lock_subscriber_tail
 from ..models import Bot, IntakeBuffer, Job
+from ..tasks import telegram_deliver
+from ..worker import Worker
 
 
 def claim_next_job() -> Job | None:
@@ -24,6 +27,36 @@ def claim_next_job() -> Job | None:
         .order_by("created_at", "id")
         .first()
     )
+
+
+class BlockingClaimWorker(Worker):
+    """Worker that can hold its claim transaction open.
+
+    The wait happens inside ``Worker.run``'s ``transaction.atomic()`` block,
+    after the real claim query acquired its row locks and before the claim is
+    committed.
+    """
+
+    def __init__(
+        self,
+        claimed: threading.Event,
+        release: threading.Event,
+        *,
+        block: bool,
+    ) -> None:
+        self.claimed = claimed
+        self.release = release
+        self.block = block
+
+    def _get_job_by_pk(self, job_pk: int) -> Job | None:
+        job = super()._get_job_by_pk(job_pk)
+        if job is not None and self.block:
+            self.claimed.set()
+            self.release.wait(10)
+        return job
+
+    def process(self, *, bot_id, updates):
+        return [], None
 
 
 @skipUnless(connection.vendor == "postgresql", "row locks require PostgreSQL")
@@ -185,3 +218,121 @@ class ConcurrentCreationTests(TransactionTestCase):
             ["earlier", "earlier-committed", "later"],
         )
         self.assertGreater(created["later"], created["earlier"])
+
+
+@skipUnless(connection.vendor == "postgresql", "row locks require PostgreSQL")
+class ConcurrentClaimPathTests(TransactionTestCase):
+    """Real Worker and delivery claim paths must not lock the shared Bot row."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="claim-path-bot",
+            telegram_api_token="telegram-token",
+        )
+
+    def job(self, *, user_id: int, processed: bool = False) -> Job:
+        values = {
+            "bot": self.bot,
+            "chat_id": 1,
+            "user_id": user_id,
+            "message_id": 1,
+            "raw_input": [],
+        }
+        if processed:
+            values.update(
+                raw_output=[],
+                processing_started_at=timezone.now(),
+                processing_finished_at=timezone.now(),
+            )
+        return Job.objects.create(**values)
+
+    def run_thread(self, target, errors: list[BaseException]) -> threading.Thread:
+        def wrapper() -> None:
+            try:
+                target()
+            except BaseException as exc:  # pragma: no cover - failure diagnostics
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=wrapper)
+        thread.start()
+        return thread
+
+    def test_worker_claims_of_two_subscribers_are_independent(self):
+        first = self.job(user_id=1)
+        second = self.job(user_id=2)
+        claimed = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        holder = self.run_thread(
+            lambda: BlockingClaimWorker(claimed, release, block=True).run(
+                job_pk=first.pk
+            ),
+            errors,
+        )
+        self.assertTrue(claimed.wait(10))
+
+        # The first claim transaction is still open. A poll by another worker
+        # must claim the other subscriber's Job instead of failing on the
+        # shared Bot row (skip_locked would drop the whole joined row).
+        BlockingClaimWorker(
+            threading.Event(),
+            threading.Event(),
+            block=False,
+        ).run()
+        second.refresh_from_db()
+        self.assertIsNotNone(second.processing_finished_at)
+
+        first.refresh_from_db()
+        self.assertIsNone(first.processing_started_at)
+
+        release.set()
+        holder.join(10)
+        self.assertEqual(errors, [])
+        first.refresh_from_db()
+        self.assertIsNotNone(first.processing_finished_at)
+
+    def test_delivery_claims_of_two_subscribers_are_independent(self):
+        first = self.job(user_id=1, processed=True)
+        second = self.job(user_id=2, processed=True)
+        first_pk = first.pk
+        claimed = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        real_save = Job.save
+
+        def blocking_save(instance, *args, **kwargs):
+            result = real_save(instance, *args, **kwargs)
+            if (
+                instance.pk == first_pk
+                and instance.delivery_started_at is not None
+                and not claimed.is_set()
+            ):
+                claimed.set()
+                release.wait(10)
+            return result
+
+        def hold_claim() -> None:
+            with patch.object(Job, "save", blocking_save):
+                telegram_deliver(job_pk=first.pk)
+
+        holder = self.run_thread(hold_claim, errors)
+        self.assertTrue(claimed.wait(10))
+
+        # The first delivery claim is still open. The periodic delivery task
+        # must claim the other subscriber's Job, not skip it because of the
+        # locked Bot row.
+        telegram_deliver()
+        second.refresh_from_db()
+        self.assertIsNotNone(second.delivery_finished_at)
+
+        first.refresh_from_db()
+        self.assertIsNone(first.delivery_finished_at)
+
+        release.set()
+        holder.join(10)
+        self.assertEqual(errors, [])
+        first.refresh_from_db()
+        self.assertIsNotNone(first.delivery_finished_at)
