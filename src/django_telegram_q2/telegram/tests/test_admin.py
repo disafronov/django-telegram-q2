@@ -408,6 +408,7 @@ class JobAdminTests(TestCase):
             bot=self.job.bot,
             chat_id=2001,
             raw_input=[],
+            raw_output=[],
             ack_finished_at=self.job.created_at,
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,

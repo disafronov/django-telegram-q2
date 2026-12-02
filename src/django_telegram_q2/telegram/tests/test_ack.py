@@ -533,30 +533,6 @@ class AckCleanupDeliveryTests(AckTestCase):
         job.refresh_from_db()
         self.assertEqual(job.delivery_cursor, 2)
 
-    def test_poll_materializes_a_legacy_error_job(self):
-        job = self.job(
-            raw_output=None,
-            processing_started_at=timezone.now(),
-            processing_finished_at=timezone.now(),
-            processing_error="handler failed",
-        )
-        bot = RecordingBot()
-
-        with patch(
-            "django_telegram_q2.telegram.tasks.run_bot",
-            side_effect=fake_run_bot(bot),
-        ):
-            telegram_deliver()
-
-        self.assertEqual(len(bot.methods), 2)
-        job.refresh_from_db()
-        self.assertEqual(
-            [payload["method"] for payload in job.raw_output],
-            ["setMessageReaction", "sendMessage"],
-        )
-        self.assertEqual(job.delivery_cursor, 2)
-        self.assertIsNotNone(job.delivery_finished_at)
-
     def test_processing_error_without_ack_skips_the_cleanup(self):
         job = self.failed_job(ack=False)
         self.assertEqual(
@@ -569,27 +545,6 @@ class AckCleanupDeliveryTests(AckTestCase):
 
         self.assertEqual(len(bot.methods), 1)
         self.assertIsInstance(bot.methods[0], SendMessage)
-
-    def test_legacy_error_job_materializes_its_delivery_sequence(self):
-        job = self.job(
-            raw_output=None,
-            processing_started_at=timezone.now(),
-            processing_finished_at=timezone.now(),
-            processing_error="handler failed",
-        )
-        bot = RecordingBot()
-
-        self.deliver(job, bot)
-
-        self.assertIsInstance(bot.methods[0], SetMessageReaction)
-        self.assertIsInstance(bot.methods[1], SendMessage)
-        job.refresh_from_db()
-        self.assertEqual(
-            [payload["method"] for payload in job.raw_output],
-            ["setMessageReaction", "sendMessage"],
-        )
-        self.assertEqual(job.delivery_cursor, 2)
-        self.assertIsNotNone(job.delivery_finished_at)
 
     @override_settings(TELEGRAM_ACK_REACTION="")
     def test_disabled_ack_skips_the_cleanup(self):

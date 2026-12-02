@@ -182,7 +182,7 @@ for the package models.
 | --- | --- |
 | `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
-| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads; for a processing failure it is the service reaction removal plus the error message) + `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
+| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads; NULL only until processing finishes; for a processing failure it is the service reaction removal plus the error message) + `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
 | `JobAttachment` | Durable `BufferedInputFile` content keyed by `attach://` identifier and scoped to its `Job`; stores bytes either in a `BinaryField` or through a `FileField`/Django Storage. |
 | `IntakeBuffer` | Mutable accumulator of consecutive events before a `Job` is created; one open buffer per subscriber (`bot` + `chat_id` + `user_id`). `message_id` points at the most recently appended message, and `updates` holds the ordered JSON payload list. |
 
@@ -549,6 +549,11 @@ the database backend or a shared external backend.
 
 ### Delivery replay and consistency limits
 
+A Job that finished processing always has `raw_output`; the database enforces
+this for successful results and failures alike, and an empty list is a valid
+sequence. `processing_error` is only an explanation and is never needed to make
+a Job deliverable.
+
 `Job.delivery_cursor` is the index of the next operation, for a successful
 result and for a processing error alike. Delivery restores only the operations
 from the cursor onward and, within them, loads only the
@@ -734,9 +739,9 @@ events instead of extracted prompt text.
   application does not react to the source message itself, the package appends
   the reaction removal to this list. A processing failure stores the optional
   reaction removal followed by the error message here as well;
-  `processing_error` remains the explanation of the failure. Rows written
-  before this change that have `processing_error` but no `raw_output` are
-  materialized on their next delivery claim.
+  `processing_error` remains the explanation of the failure. `raw_output` is
+  NULL only until processing finishes: a finished Job always stores a list,
+  possibly empty.
 - `Job.reply_target` is renamed to `Job.chat_id` and is a native
   `BigIntegerField`; `Job.reply_to_message_id` is renamed to `Job.message_id`.
   `Job.user_id` and `IntakeBuffer.user_id` are added, and `IntakeBuffer.chat_id`
@@ -778,6 +783,15 @@ because they never went through the ACK → processing chain: they keep their
 historical behaviour, get no new reaction, and are not blocked by the new
 readiness rule. Jobs created after the upgrade start unacknowledged; their first
 chain run sets the field.
+`0010_unified_delivery_output` replaces
+`tg_job_processing_finished_requires_result_or_error` with
+`tg_job_processing_finished_requires_output`, so a finished Job must have a
+stored delivery sequence even when it failed; it also aligns
+`tg_job_delivery_started_requires_output` and `tg_job_ready_delivery_idx` with
+that invariant. The migration **aborts** if any Job finished processing with a
+NULL `raw_output` (only possible with an intermediate 2.0 build, because the
+documented 1.x upgrade starts from an empty Job table). It never fabricates or
+deletes rows: archive, delete, or reset those Jobs and rerun migrate.
 
 Recommended upgrade order:
 

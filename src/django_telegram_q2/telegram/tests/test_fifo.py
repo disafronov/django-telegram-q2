@@ -208,6 +208,7 @@ class ProcessingFifoTests(FifoTestCase):
     def test_processing_error_finishes_the_stage(self):
         first = self.job(
             update_id=10,
+            raw_output=[],
             processing_started_at=self.now,
             processing_finished_at=self.now,
             processing_error="handler failed",
@@ -585,6 +586,7 @@ class AdminFifoTests(FifoTestCase):
         earlier = self.job(update_id=10)
         later = self.job(
             update_id=11,
+            raw_output=[],
             processing_started_at=self.now,
             processing_finished_at=self.now,
             processing_error="failed",
@@ -635,6 +637,7 @@ class AdminFifoTests(FifoTestCase):
     ):
         historical = self.job(
             update_id=10,
+            raw_output=[],
             processing_started_at=self.now,
             processing_finished_at=self.now,
             processing_error="failed",

@@ -551,12 +551,6 @@ def telegram_deliver(job_pk: int | None = None) -> None:
                 return
             job = next_job
 
-        if job.processing_error is not None and job.raw_output is None:
-            # Rows written before the error delivery became a persisted
-            # operation sequence have no cursor-tracked output yet. Persist it
-            # in the claim transaction so the error message is not skipped.
-            outputs.materialize_error_delivery(job)
-
         job.delivery_started_at = timezone.now()
         job.save(update_fields=["delivery_started_at", "updated_at"])
 
