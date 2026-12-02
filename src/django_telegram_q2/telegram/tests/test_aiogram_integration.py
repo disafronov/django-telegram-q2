@@ -379,6 +379,7 @@ class IngestIntegrationTests(TestCase):
         cls.bot = Bot.objects.create(
             name="ingest-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=123,
             telegram_usernames=["integration_bot"],
         )
 
@@ -529,6 +530,8 @@ class DeliveryIntegrationTests(TestCase):
         cls.bot = Bot.objects.create(
             name="delivery-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=123,
+            telegram_usernames=["integration_bot"],
         )
 
     def _job(self, methods: list | None = None, **overrides) -> Job:
@@ -858,6 +861,8 @@ class AckIntegrationTests(TestCase):
         cls.bot = Bot.objects.create(
             name="ack-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=123,
+            telegram_usernames=["integration_bot"],
         )
 
     def _job(self):
@@ -973,11 +978,13 @@ class MultiBotIntegrationTests(TestCase):
         first = Bot.objects.create(
             name="first-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=111,
             telegram_usernames=["first_bot"],
         )
         second = Bot.objects.create(
             name="second-bot",
             telegram_api_token=_OTHER_TOKEN,
+            telegram_bot_id=222,
             telegram_usernames=["second_bot"],
         )
         transport = FakeTelegramTransport()
@@ -1028,6 +1035,7 @@ class CommandAckIntegrationTests(TestCase):
         cls.bot = Bot.objects.create(
             name="command-ack-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=123,
             telegram_usernames=["integration_bot"],
         )
 
@@ -1065,6 +1073,7 @@ class CallbackQueryIntegrationTests(TestCase):
         cls.bot = Bot.objects.create(
             name="callback-bot",
             telegram_api_token=_TOKEN,
+            telegram_bot_id=123,
             telegram_usernames=["integration_bot"],
         )
 

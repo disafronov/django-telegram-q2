@@ -56,8 +56,9 @@ def accept_telegram_update(
     the caller's instance, so the authorization (when a webhook secret is
     given), the identity gate, the command matching, and the recorded event all
     observe the same committed state. A stale instance can therefore not accept
-    an event after the token changed or the identity was invalidated. The intake
-    itself still runs per subscriber and never locks the shared Bot row.
+    an event after the token changed or the identity was invalidated. The
+    shared Bot lock still lets several subscribers of one bot be accepted
+    together, and no Telegram call runs under it.
 
     Only events that can be attributed to a subscriber are accepted: text
     messages (plain or commands addressed to this bot) and callback queries
@@ -70,9 +71,9 @@ def accept_telegram_update(
 
     with transaction.atomic():
         current = _current_bot(bot.pk, webhook_secret)
-        if current is None or not current.telegram_usernames:
+        if current is None or not current.credentials_confirmed:
             logger.info(
-                "Bot %s: identity is not current, refusing update %d",
+                "Bot %s: identity is not confirmed, refusing update %d",
                 bot.pk,
                 update.update_id,
             )

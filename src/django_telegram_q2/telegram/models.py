@@ -233,15 +233,29 @@ class Bot(models.Model):
 
     @property
     def credentials_confirmed(self) -> bool:
-        """Whether the current token was confirmed for this Telegram entity.
+        """Whether the current token is confirmed for this Telegram bot.
 
-        The usernames are written only by a successful ``getMe`` whose id
-        matches the stored one, and ``save()`` clears them when the token
-        changes. An empty list therefore means the token is not proven to
-        belong to this bot, so it must not be used for intake or Telegram calls
-        of an established identity.
+        Confirmation needs both halves of the ``getMe`` result: the Telegram
+        bot id, which binds the record to one bot, and a non-empty username
+        list, which commands are matched against. Neither value is derived
+        from the token, and ``save()`` clears the usernames when the token
+        changes, so a record missing either half has no identity yet. Only an
+        identity fetch may run for such a bot; intake, ACK, delivery, polling,
+        and webhook changes must wait until ``getMe`` confirms it.
         """
-        return bool(self.telegram_usernames)
+        return self.telegram_bot_id is not None and bool(self.telegram_usernames)
+
+    @classmethod
+    def confirmed_credentials_q(cls, prefix: str = "") -> Q:
+        """Return the ORM form of :attr:`credentials_confirmed`.
+
+        ``prefix`` names the relation to the Bot (``"bot__"`` from a Job), so
+        queries apply exactly the same rule as the Python property instead of
+        approximating it.
+        """
+        return Q(**{f"{prefix}telegram_bot_id__isnull": False}) & ~Q(
+            **{f"{prefix}telegram_usernames": []}
+        )
 
     def rotate_webhook_secret(self) -> None:
         """Generate a new webhook_secret and invalidate current webhook registration."""

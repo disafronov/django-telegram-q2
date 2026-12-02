@@ -63,6 +63,30 @@ class BotIdentityTests(TestCase):
         self.assertEqual(bot.telegram_usernames, [])
         self.assertFalse(bot.credentials_confirmed)
 
+    def test_credentials_require_a_bot_id_and_usernames(self):
+        bot = self.create_bot()
+        cases = [
+            (None, [], False),
+            (None, ["KnownBot"], False),
+            (111, [], False),
+            (111, ["KnownBot"], True),
+        ]
+
+        for telegram_bot_id, usernames, expected in cases:
+            with self.subTest(telegram_bot_id=telegram_bot_id, usernames=usernames):
+                bot.telegram_bot_id = telegram_bot_id
+                bot.telegram_usernames = usernames
+                bot.save()
+
+                self.assertEqual(bot.credentials_confirmed, expected)
+                self.assertEqual(
+                    Bot.objects.filter(
+                        Bot.confirmed_credentials_q(),
+                        pk=bot.pk,
+                    ).exists(),
+                    expected,
+                )
+
     def test_saving_without_a_token_change_keeps_the_identity(self):
         bot = self.create_bot()
 
