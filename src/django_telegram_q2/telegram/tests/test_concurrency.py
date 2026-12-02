@@ -18,9 +18,10 @@ from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 
 from .. import admin as admin_module
+from .. import intake as intake_module
 from ..admin import JobAdmin
 from ..intake import _flush_intake, _lock_subscriber_tail, accept_telegram_update
-from ..models import Bot, IntakeBuffer, Job
+from ..models import Bot, IntakeBuffer, Job, generate_webhook_secret
 from ..tasks import (
     _manage_webhook_for_bot,
     refresh_bot_identity,
@@ -1091,3 +1092,132 @@ class BotStateLockTests(TransactionTestCase):
         self.assertEqual(self.bot.telegram_update_offset, 0)
         self.assertFalse(IntakeBuffer.objects.exists())
         self.assertFalse(Job.objects.exists())
+
+
+@skipUnless(connection.vendor == "postgresql", "row locks require PostgreSQL")
+class SharedBotLockTests(TransactionTestCase):
+    """Intake holds a shared Bot row lock; state changes wait for it."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="shared-bot-lock",
+            telegram_api_token="123456:ABC-DEF1234abcdef",
+            telegram_bot_id=111,
+            telegram_usernames=["LockBot"],
+        )
+
+    def start(self, target, errors: list[BaseException]) -> threading.Thread:
+        def wrapper() -> None:
+            try:
+                target()
+            except BaseException as exc:  # pragma: no cover - diagnostics
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=wrapper)
+        thread.start()
+        return thread
+
+    def hold_intake(
+        self,
+        entered: threading.Event,
+        release: threading.Event,
+        errors: list[BaseException],
+    ) -> tuple[threading.Thread, dict[str, bool]]:
+        """Start one intake and pause it right after the shared lock is taken."""
+        real_lock = intake_module._share_lock_bot
+        blocking = {"on": True}
+
+        def wrapper(bot_pk: int) -> None:
+            real_lock(bot_pk)
+            if blocking["on"]:
+                entered.set()
+                release.wait(10)
+
+        def run() -> None:
+            with patch.object(intake_module, "_share_lock_bot", wrapper):
+                accept_telegram_update(
+                    self.bot,
+                    intake_message(100, text="held", chat_id=1, user_id=1),
+                )
+
+        return self.start(run, errors), blocking
+
+    def test_two_intakes_of_one_bot_share_the_lock(self):
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        holder, blocking = self.hold_intake(entered, release, errors)
+        self.assertTrue(entered.wait(10))
+        blocking["on"] = False
+
+        result: dict[str, str] = {}
+
+        def contender() -> None:
+            result["value"] = accept_telegram_update(
+                self.bot,
+                intake_message(101, text="parallel", chat_id=2, user_id=2),
+            )
+
+        contender_thread = self.start(contender, errors)
+        contender_thread.join(5)
+        # A shared lock lets the second subscriber finish while the first
+        # transaction is still open; an exclusive lock would block it.
+        self.assertFalse(contender_thread.is_alive())
+        self.assertEqual(result, {"value": "accepted"})
+
+        release.set()
+        holder.join(10)
+        self.assertEqual(errors, [])
+        self.assertEqual(IntakeBuffer.objects.count(), 2)
+
+    def assert_state_change_waits(self, **fields) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        holder, blocking = self.hold_intake(entered, release, errors)
+        self.assertTrue(entered.wait(10))
+        blocking["on"] = False
+
+        updated = threading.Event()
+
+        def change_state() -> None:
+            with transaction.atomic():
+                Bot.objects.filter(pk=self.bot.pk).update(**fields)
+            updated.set()
+
+        changer = self.start(change_state, errors)
+        self.assertFalse(updated.wait(0.5))
+
+        release.set()
+        holder.join(10)
+        changer.join(10)
+        self.assertTrue(updated.is_set())
+        self.assertEqual(errors, [])
+
+        self.bot.refresh_from_db()
+        for field, value in fields.items():
+            self.assertEqual(getattr(self.bot, field), value)
+
+    def test_token_change_waits_for_intake(self):
+        self.assert_state_change_waits(telegram_api_token="654321:ZYX-WVU9876fedcba")
+
+    def test_disable_waits_for_intake(self):
+        self.assert_state_change_waits(enabled=False)
+
+    def test_webhook_secret_rotation_waits_for_intake(self):
+        self.assert_state_change_waits(webhook_secret=generate_webhook_secret())
+
+    def test_intake_after_a_committed_change_uses_the_current_state(self):
+        stale = Bot.objects.get(pk=self.bot.pk)
+        Bot.objects.filter(pk=self.bot.pk).update(
+            telegram_api_token="654321:ZYX-WVU9876fedcba",
+            telegram_usernames=[],
+        )
+
+        self.assertEqual(
+            accept_telegram_update(stale, intake_message(100, text="late")),
+            "unavailable",
+        )
+        self.assertFalse(IntakeBuffer.objects.exists())
