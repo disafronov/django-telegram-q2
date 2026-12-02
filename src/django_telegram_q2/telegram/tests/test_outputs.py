@@ -47,6 +47,35 @@ def method_payload(method) -> dict:
     return deserialize_telegram_object(method).data
 
 
+def callback_input() -> list[dict]:
+    """Return the stored raw_input of a Job created from a callback query."""
+    from aiogram.types import Update
+    from aiogram.utils.serialization import deserialize_telegram_object_to_python
+
+    update = Update.model_validate(
+        {
+            "update_id": 1,
+            "callback_query": {
+                "id": "callback-1",
+                "from": {"id": 1, "is_bot": False, "first_name": "Alice"},
+                "chat_instance": "chat-instance",
+                "data": "payload",
+                "message": {
+                    "chat": {"id": 123, "type": "private"},
+                    "message_id": 456,
+                    "date": 1700000000,
+                },
+            },
+        }
+    )
+    return [
+        deserialize_telegram_object_to_python(
+            update,
+            include_api_method_name=False,
+        )
+    ]
+
+
 def storage_files() -> list[str]:
     """Return all physical files below the test MEDIA_ROOT."""
     result: list[str] = []
@@ -369,6 +398,41 @@ class StoreResultDatabaseTests(AttachmentTestCase):
             chat_id=123,
             message_id=456,
             raw_input=[],
+            processing_started_at=timezone.now(),
+            ack_finished_at=timezone.now(),
+        )
+
+        outputs.store_error(job, "handler failed")
+
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage"],
+        )
+
+    def test_callback_query_result_skips_the_reaction_removal(self):
+        job = Job.objects.create(
+            user_id=1,
+            bot=self.bot,
+            chat_id=123,
+            message_id=456,
+            raw_input=callback_input(),
+            processing_started_at=timezone.now(),
+            ack_finished_at=timezone.now(),
+        )
+
+        outputs.store_result(job, [])
+
+        job.refresh_from_db()
+        self.assertEqual(job.raw_output, [])
+
+    def test_callback_query_error_skips_the_reaction_removal(self):
+        job = Job.objects.create(
+            user_id=1,
+            bot=self.bot,
+            chat_id=123,
+            message_id=456,
+            raw_input=callback_input(),
             processing_started_at=timezone.now(),
             ack_finished_at=timezone.now(),
         )
