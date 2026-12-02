@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, get_args
 
 import aiogram.methods as methods_module
 from aiogram.methods.base import TelegramMethod
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, InputFile
 from aiogram.utils.serialization import deserialize_telegram_object
 from django.core.files.base import ContentFile
 from django.db import transaction
 from django.utils import timezone
+from pydantic import BaseModel
 
 from ..common.sanitize import sanitize_error
 from .attachments import (
@@ -21,10 +22,13 @@ from .attachments import (
     read_attachment_content,
 )
 from .models import Job, JobAttachment
+from .storage import get_attachment_storage, get_attachment_storage_alias
 
 logger = logging.getLogger(__name__)
 
 MethodRegistry = dict[str, type[TelegramMethod[Any]]]
+
+ATTACH_PREFIX = "attach://"
 
 
 def build_method_registry() -> MethodRegistry:
@@ -120,6 +124,7 @@ def _store_database(
                     filename=file_obj.filename or "",
                     content=file_obj.data,
                     file="",
+                    storage_alias="",
                 )
                 for attach_id, file_obj in files.items()
             ]
@@ -133,6 +138,8 @@ def _store_storage(
     files: dict[str, BufferedInputFile],
 ) -> None:
     """Write files to Django Storage, then commit rows and output atomically."""
+    alias = get_attachment_storage_alias()
+    storage = get_attachment_storage(alias)
     created_files: list[tuple[Any, str]] = []
     attachments: list[JobAttachment] = []
 
@@ -143,7 +150,11 @@ def _store_storage(
                 attach_id=attach_id,
                 filename=file_obj.filename or "",
                 content=None,
+                storage_alias=alias,
             )
+            # Write through the alias captured for this attachment so the
+            # recorded alias and the physical location cannot diverge.
+            attachment.file.storage = storage
             attachment.file.save(
                 file_obj.filename or "",
                 ContentFile(file_obj.data),
@@ -152,7 +163,7 @@ def _store_storage(
             name = attachment.file.name
             if name is None:
                 raise ValueError("Attachment storage did not assign a file name")
-            created_files.append((attachment.file.storage, name))
+            created_files.append((storage, name))
             attachments.append(attachment)
 
         with transaction.atomic():
@@ -162,9 +173,9 @@ def _store_storage(
     except Exception:
         # Storage writes are not part of the DB transaction: remove files that
         # were written before the DB operation failed.
-        for storage, name in created_files:
+        for created_storage, name in created_files:
             try:
-                storage.delete(name)
+                created_storage.delete(name)
             except Exception:
                 logger.warning(
                     "Failed to clean up attachment file %s after save failure",
@@ -209,46 +220,164 @@ def store_error(job: Job, error: str) -> None:
         )
 
 
-def _resolve_attachments(
-    value: Any,
-    attachments: dict[str, JobAttachment],
-) -> Any:
-    """Recursively replace ``attach://`` references with BufferedInputFile."""
-    if isinstance(value, str):
-        if not value.startswith("attach://"):
-            return value
-        attach_id = value[len("attach://") :]
-        attachment = attachments.get(attach_id)
+class _AttachmentLoader:
+    """Load attachments on demand and never fetch already-delivered ones."""
+
+    def __init__(self, job: Job) -> None:
+        self._job = job
+        self._cache: dict[str, JobAttachment] = {}
+
+    def get(self, attach_id: str) -> JobAttachment:
+        attachment = self._cache.get(attach_id)
         if attachment is None:
-            raise ValueError(f"Missing attachment for attach://{attach_id}")
+            attachment = self._job.attachments.filter(attach_id=attach_id).first()
+            if attachment is None:
+                raise ValueError(f"Missing attachment for attach://{attach_id}")
+            self._cache[attach_id] = attachment
+        return attachment
+
+
+def _annotation_accepts_input_file(annotation: Any) -> bool:
+    """Return whether a pydantic annotation describes a Telegram file field.
+
+    aiogram declares file parameters as ``InputFile`` or a union that includes
+    it, so the annotation identifies genuine ``attach://`` references without a
+    hand-maintained list of method field names.
+    """
+    if annotation is None:
+        return False
+    if annotation is InputFile:
+        return True
+    if isinstance(annotation, type) and issubclass(annotation, InputFile):
+        return True
+    return any(
+        _annotation_accepts_input_file(argument) for argument in get_args(annotation)
+    )
+
+
+def _item_annotation(annotation: Any) -> Any:
+    """Return the element annotation of a list-like annotation, if any."""
+    arguments = get_args(annotation)
+    return arguments[0] if arguments else None
+
+
+def _model_classes(annotation: Any) -> list[type[BaseModel]]:
+    """Collect aiogram model classes referenced by an annotation."""
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return [annotation]
+    classes: list[type[BaseModel]] = []
+    for argument in get_args(annotation):
+        classes.extend(_model_classes(argument))
+    return classes
+
+
+def _select_model_class(
+    annotation: Any,
+    value: dict[str, Any],
+) -> type[BaseModel] | None:
+    """Pick the concrete model class for a nested payload dict."""
+    candidates = _model_classes(annotation)
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    discriminator = value.get("type")
+    if isinstance(discriminator, str):
+        for candidate in candidates:
+            field = candidate.model_fields.get("type")
+            if field is None:
+                continue
+            allowed = get_args(field.annotation) or (field.default,)
+            if any(
+                argument == discriminator
+                or getattr(argument, "value", argument) == discriminator
+                for argument in allowed
+            ):
+                return candidate
+
+    # Fall back to a unique field-name match for undiscriminated unions.
+    matches = [
+        candidate
+        for candidate in candidates
+        if set(value).issubset(candidate.model_fields.keys())
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _resolve_mapping(
+    value: dict[str, Any],
+    model_class: type[BaseModel] | None,
+    attachments: _AttachmentLoader,
+) -> dict[str, Any]:
+    """Resolve attachment references in a payload mapping."""
+    fields = model_class.model_fields if model_class is not None else {}
+    return {
+        key: _resolve_raw(
+            item,
+            fields[key].annotation if key in fields else None,
+            attachments,
+        )
+        for key, item in value.items()
+    }
+
+
+def _resolve_raw(
+    value: Any,
+    annotation: Any,
+    attachments: _AttachmentLoader,
+) -> Any:
+    """Resolve genuine attachment references in a raw payload value."""
+    if isinstance(value, str):
+        if not value.startswith(ATTACH_PREFIX):
+            return value
+        # A plain text field keeps its literal value even when it looks like a
+        # reference to an existing attachment.
+        if not _annotation_accepts_input_file(annotation):
+            return value
+        attachment = attachments.get(value[len(ATTACH_PREFIX) :])
         return BufferedInputFile(
             read_attachment_content(attachment),
             filename=attachment.filename,
         )
-    if isinstance(value, dict):
-        return {
-            key: _resolve_attachments(item, attachments) for key, item in value.items()
-        }
     if isinstance(value, list):
-        return [_resolve_attachments(item, attachments) for item in value]
+        item_annotation = _item_annotation(annotation)
+        return [_resolve_raw(item, item_annotation, attachments) for item in value]
+    if isinstance(value, dict):
+        return _resolve_mapping(
+            value,
+            _select_model_class(annotation, value),
+            attachments,
+        )
     return value
 
 
-def restore_methods(job: Job) -> list[TelegramMethod[Any]]:
-    """Restore native methods and their BufferedInputFile attachments."""
+def restore_methods(
+    job: Job,
+    cursor: int = 0,
+) -> list[TelegramMethod[Any]]:
+    """Restore the methods that still need delivery, starting at *cursor*.
+
+    The returned list is a slice of the stored operation list, so an item at
+    position ``n`` has the absolute index ``cursor + n``. Attachments are loaded
+    lazily only when a remaining operation actually references them; an
+    unavailable attachment of an already delivered operation is never read.
+    """
     if job.raw_output is None:
         return []
     if not isinstance(job.raw_output, list):
         raise ValueError(
             "Job.raw_output is not a serialized list of TelegramMethod payloads"
         )
+    if cursor < 0:
+        raise ValueError("Job.delivery_cursor must not be negative")
+    if cursor >= len(job.raw_output):
+        return []
 
-    attachments = {
-        attachment.attach_id: attachment for attachment in job.attachments.all()
-    }
+    attachments = _AttachmentLoader(job)
     methods: list[TelegramMethod[Any]] = []
 
-    for payload in job.raw_output:
+    for payload in job.raw_output[cursor:]:
         if not isinstance(payload, dict):
             raise ValueError("Serialized TelegramMethod payload must be a dict")
         method_name = payload.get("method")
@@ -260,8 +389,7 @@ def restore_methods(job: Job) -> list[TelegramMethod[Any]]:
 
         data = dict(payload)
         data.pop("method", None)
-        methods.append(
-            method_class.model_validate(_resolve_attachments(data, attachments))
-        )
+        resolved = _resolve_raw(data, method_class, attachments)
+        methods.append(method_class.model_validate(resolved))
 
     return methods

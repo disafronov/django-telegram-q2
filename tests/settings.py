@@ -90,6 +90,9 @@ TEMPLATES = [
 STATIC_URL = "/static/"
 
 MEDIA_ROOT = tempfile.mkdtemp(prefix="django-telegram-q2-test-media-")
+# A second attachment storage alias with a distinct location, used to verify
+# that stored attachments keep using the alias they were written with.
+ATTACHMENTS_ALT_ROOT = tempfile.mkdtemp(prefix="django-telegram-q2-test-media-alt-")
 STORAGES = {
     "default": {
         "BACKEND": "django.core.files.storage.FileSystemStorage",
@@ -99,6 +102,10 @@ STORAGES = {
     },
     "attachments": {
         "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "attachments_alt": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+        "OPTIONS": {"location": ATTACHMENTS_ALT_ROOT},
     },
 }
 
