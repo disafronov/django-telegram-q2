@@ -200,6 +200,27 @@ class FakeTelegramTransport:
             "has_custom_certificate": False,
             "pending_update_count": 0,
         }
+        # The installed aiogram version returns BotFullInfo from getMe: the
+        # main username plus the optional list of active usernames.
+        self.bot_info: dict[str, Any] = {
+            "id": 123,
+            "is_bot": True,
+            "first_name": "Integration Bot",
+            "username": "integration_bot",
+            "active_usernames": ["integration_bot", "integration_alt"],
+            "can_join_groups": True,
+            "can_read_all_group_messages": False,
+            "supports_guest_queries": False,
+            "supports_inline_queries": False,
+            "needs_inline_query_location": False,
+            "can_connect_to_business": False,
+            "has_main_web_app": False,
+            "has_topics_enabled": False,
+            "allows_users_to_create_topics": False,
+            "has_topic_sidebar": False,
+            "can_manage_bots": False,
+            "supports_join_request_queries": False,
+        }
 
     def _attach_session(self, session_self: Any) -> FakeClientSession:
         """Store a fake session on the ``AiohttpSession`` being patched."""
@@ -234,6 +255,8 @@ class FakeTelegramTransport:
             if parameters is not None:
                 error["parameters"] = parameters
             return status, error
+        if request.method == "getMe":
+            return 200, {"ok": True, "result": self.bot_info}
         if request.method == "getUpdates":
             return 200, {"ok": True, "result": self.updates.get(request.token, [])}
         if request.method == "getWebhookInfo":
@@ -330,6 +353,7 @@ class IngestIntegrationTests(TestCase):
         cls.bot = Bot.objects.create(
             name="ingest-bot",
             telegram_api_token=_TOKEN,
+            telegram_usernames=["integration_bot"],
         )
 
     def test_get_updates_are_deserialized_and_ingested(self):
@@ -347,6 +371,10 @@ class IngestIntegrationTests(TestCase):
         self.assertEqual(request.method, "getUpdates")
         self.assertEqual(request.token, _TOKEN)
         self.assertEqual(request.field("timeout"), "10")
+        self.assertEqual(
+            json.loads(request.field("allowed_updates")),
+            ["message", "callback_query"],
+        )
         self.assertNotIn("offset", request.fields)
 
         buffer = IntakeBuffer.objects.get()
@@ -409,6 +437,42 @@ class IngestIntegrationTests(TestCase):
             [update.message.text for update in restored],
             ["first", "second"],
         )
+
+    def test_ingest_stores_the_identity_reported_by_get_me(self):
+        self.bot.telegram_usernames = []
+        self.bot.save()
+        transport = FakeTelegramTransport()
+
+        with transport.patch():
+            telegram_ingest()
+
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            ["getMe", "getUpdates"],
+        )
+        self.bot.refresh_from_db()
+        self.assertEqual(
+            self.bot.telegram_usernames,
+            ["integration_bot", "integration_alt"],
+        )
+
+    def test_ingest_skips_polling_while_the_identity_is_unavailable(self):
+        self.bot.telegram_usernames = []
+        self.bot.save()
+        transport = FakeTelegramTransport()
+        transport.fail("getMe", 401, "Unauthorized")
+
+        with transport.patch():
+            telegram_ingest()
+
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            ["getMe"],
+        )
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_usernames, [])
+        self.assertEqual(self.bot.telegram_update_offset, 0)
+        self.assertFalse(Job.objects.exists())
 
     @patch("django_telegram_q2.telegram.tasks.logger")
     def test_conflict_error_is_mapped_and_logged(self, logger):
@@ -829,22 +893,26 @@ class WebhookIntegrationTests(TestCase):
 
         self.assertEqual(
             [request.method for request in transport.requests],
-            ["getWebhookInfo", "setWebhook"],
+            ["getMe", "getWebhookInfo", "setWebhook"],
         )
-        register = transport.requests[1]
+        register = transport.requests[2]
         self.assertEqual(register.token, _TOKEN)
         self.assertEqual(register.field("url"), "https://example.com/webhook/")
         self.assertEqual(register.field("secret_token"), self.bot.webhook_secret)
         self.assertEqual(register.field("drop_pending_updates"), "false")
         self.assertEqual(
             json.loads(register.field("allowed_updates")),
-            ["message"],
+            ["message", "callback_query"],
         )
 
         self.bot.refresh_from_db()
         self.assertIsNotNone(self.bot.webhook_enabled_at)
         self.assertIsNone(self.bot.webhook_disabled_at)
-        self.assertEqual(len(transport.sessions), 2)
+        self.assertEqual(
+            self.bot.telegram_usernames,
+            ["integration_bot", "integration_alt"],
+        )
+        self.assertEqual(len(transport.sessions), 3)
         self.assertTrue(all(session.closed for session in transport.sessions))
 
     @override_settings(BASE_URL="https://example.com")
@@ -861,9 +929,9 @@ class WebhookIntegrationTests(TestCase):
 
         self.assertEqual(
             [request.method for request in transport.requests],
-            ["getWebhookInfo", "deleteWebhook"],
+            ["getMe", "getWebhookInfo", "deleteWebhook"],
         )
-        delete = transport.requests[1]
+        delete = transport.requests[2]
         self.assertEqual(delete.field("drop_pending_updates"), "false")
 
         self.bot.refresh_from_db()
@@ -879,10 +947,12 @@ class MultiBotIntegrationTests(TestCase):
         first = Bot.objects.create(
             name="first-bot",
             telegram_api_token=_TOKEN,
+            telegram_usernames=["first_bot"],
         )
         second = Bot.objects.create(
             name="second-bot",
             telegram_api_token=_OTHER_TOKEN,
+            telegram_usernames=["second_bot"],
         )
         transport = FakeTelegramTransport()
         transport.set_updates(

@@ -35,6 +35,7 @@ class BotAdminTests(SimpleTestCase):
                         "fields": (
                             "name",
                             "telegram_api_token",
+                            "telegram_usernames",
                             "enabled",
                             "telegram_update_offset",
                         )
@@ -58,6 +59,7 @@ class BotAdminTests(SimpleTestCase):
                 "webhook_enabled_at",
                 "webhook_disabled_at",
                 "telegram_update_offset",
+                "telegram_usernames",
                 "updated_at",
                 "created_at",
             ),

@@ -176,6 +176,13 @@ class Bot(models.Model):
         default=generate_webhook_secret,
     )
 
+    # Telegram usernames of this bot as reported by ``getMe``: the main
+    # username followed by the active ones, in the order the SDK returns them.
+    # Empty until the identity was fetched, which blocks event intake: a
+    # command naming a bot cannot be matched without it, and events must not be
+    # accepted under an identity that a token change invalidated.
+    telegram_usernames = models.JSONField(default=list, blank=True)
+
     enabled = models.BooleanField(default=True)
     telegram_update_offset = models.IntegerField(default=0)
     webhook_enabled_at = models.DateTimeField(null=True, blank=True)
@@ -193,6 +200,30 @@ class Bot(models.Model):
 
     def __str__(self) -> str:
         return self.name
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        """Drop stored usernames when the API token changes.
+
+        Usernames belong to the bot the token authenticates. Replacing the
+        token invalidates them, so intake stops until ``telegram_setup``
+        fetches the identity of the new bot. Saving without the token in
+        ``update_fields`` cannot change it, so the extra lookup is skipped.
+        """
+        update_fields = kwargs.get("update_fields")
+        if self.pk is not None and (
+            update_fields is None or "telegram_api_token" in update_fields
+        ):
+            previous = (
+                type(self)
+                .objects.filter(pk=self.pk)
+                .values_list("telegram_api_token", flat=True)
+                .first()
+            )
+            if previous is not None and previous != self.telegram_api_token:
+                self.telegram_usernames = []
+                if update_fields is not None:
+                    kwargs["update_fields"] = [*update_fields, "telegram_usernames"]
+        super().save(*args, **kwargs)
 
     def rotate_webhook_secret(self) -> None:
         """Generate a new webhook_secret and invalidate current webhook registration."""
