@@ -44,6 +44,66 @@ class BotModelTests(TestCase):
         int(secret, 16)
 
 
+class BotIdentityTests(TestCase):
+    """Stored Telegram usernames belong to the token that produced them."""
+
+    def create_bot(self, **overrides) -> Bot:
+        values = {
+            "name": "identity-bot",
+            "telegram_api_token": "first-token",
+            "telegram_usernames": ["KnownBot"],
+        }
+        values.update(overrides)
+        return Bot.objects.create(**values)
+
+    def test_new_bot_has_no_identity(self):
+        bot = Bot.objects.create(name="new-bot", telegram_api_token="token")
+
+        self.assertEqual(bot.telegram_usernames, [])
+
+    def test_saving_without_a_token_change_keeps_the_identity(self):
+        bot = self.create_bot()
+
+        bot.name = "renamed-bot"
+        bot.save()
+
+        bot.refresh_from_db()
+        self.assertEqual(bot.telegram_usernames, ["KnownBot"])
+
+    def test_replacing_the_token_invalidates_the_identity(self):
+        bot = self.create_bot()
+
+        bot.telegram_api_token = "second-token"
+        bot.save()
+
+        bot.refresh_from_db()
+        self.assertEqual(bot.telegram_api_token, "second-token")
+        self.assertEqual(bot.telegram_usernames, [])
+
+    def test_replacing_the_token_with_update_fields_invalidates_the_identity(
+        self,
+    ):
+        bot = self.create_bot()
+
+        bot.telegram_api_token = "second-token"
+        bot.save(update_fields=["telegram_api_token"])
+
+        bot.refresh_from_db()
+        self.assertEqual(bot.telegram_usernames, [])
+
+    def test_an_unsaved_bot_keeps_the_configured_usernames(self):
+        bot = Bot(
+            name="unsaved-bot",
+            telegram_api_token="token",
+            telegram_usernames=["OfflineBot"],
+        )
+
+        bot.save()
+
+        bot.refresh_from_db()
+        self.assertEqual(bot.telegram_usernames, ["OfflineBot"])
+
+
 class JobModelTests(TestCase):
     def test_processing_finished_requires_processing_started(self):
         bot = Bot.objects.create(
