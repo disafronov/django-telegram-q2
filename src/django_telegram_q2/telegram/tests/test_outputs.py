@@ -254,7 +254,7 @@ class StoreResultDatabaseTests(AttachmentTestCase):
 
         attachment = JobAttachment.objects.get(job=self.job)
         self.assertEqual(attachment.filename, "file.txt")
-        self.assertEqual(attachment.content, b"payload")
+        self.assertEqual(bytes(attachment.content), b"payload")
         self.assertEqual(attachment.file, "")
 
     def test_empty_operations_store_empty_list(self):
@@ -276,7 +276,7 @@ class StoreResultDatabaseTests(AttachmentTestCase):
         )
 
         attachment = JobAttachment.objects.get(job=self.job)
-        self.assertEqual(attachment.content, b"")
+        self.assertEqual(bytes(attachment.content), b"")
         self.assertIsNotNone(attachment.content)
         self.assertEqual(attachment.filename, "empty.txt")
 
@@ -303,7 +303,7 @@ class StoreResultDatabaseTests(AttachmentTestCase):
         )
 
         self.assertFalse(JobAttachment.objects.filter(pk=old.pk).exists())
-        self.assertEqual(JobAttachment.objects.get(job=self.job).content, b"new")
+        self.assertEqual(bytes(JobAttachment.objects.get(job=self.job).content), b"new")
 
     def test_database_rollback_leaves_no_attachments(self):
         with patch.object(
@@ -1027,7 +1027,7 @@ class AttachmentModelTests(AttachmentTestCase):
         )
 
         attachment.refresh_from_db()
-        self.assertEqual(attachment.content, b"")
+        self.assertEqual(bytes(attachment.content), b"")
         self.assertIsNotNone(attachment.content)
 
     def test_attachment_identifier_is_unique_per_job(self):
