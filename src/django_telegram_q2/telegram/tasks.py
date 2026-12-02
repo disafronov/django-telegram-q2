@@ -415,7 +415,9 @@ def telegram_deliver(job_pk: int | None = None) -> None:
         if job_pk is not None:
             try:
                 job = (
-                    Job.objects.select_for_update(skip_locked=True)
+                    # Lock only the Job row; the Bot row is read-only here and
+                    # must stay available to other subscribers of the bot.
+                    Job.objects.select_for_update(skip_locked=True, of=("self",))
                     .select_related("bot")
                     .get(pk=job_pk)
                 )
@@ -435,15 +437,17 @@ def telegram_deliver(job_pk: int | None = None) -> None:
         else:
             stale_seconds = settings.Q2_DELIVERY_STALE_JOB_SECONDS
             stale_cutoff = timezone.now() - timedelta(seconds=stale_seconds)
-            Job.objects.select_for_update(skip_locked=True).stale_delivery(
-                stale_cutoff
-            ).update(delivery_started_at=None, updated_at=timezone.now())
+            Job.objects.select_for_update(
+                skip_locked=True, of=("self",)
+            ).stale_delivery(stale_cutoff).update(
+                delivery_started_at=None, updated_at=timezone.now()
+            )
 
             # Delivery follows Job creation order, not processing completion
             # order: a later Job may have been processed earlier, but the
             # subscriber still receives responses in the order it sent input.
             next_job = (
-                Job.objects.select_for_update(skip_locked=True)
+                Job.objects.select_for_update(skip_locked=True, of=("self",))
                 .ready_for_delivery()
                 .select_related("bot")
                 .order_by("created_at", "id")
