@@ -115,6 +115,7 @@ class BotAdmin(admin.ModelAdmin):
                 "fields": (
                     "name",
                     "telegram_api_token",
+                    "telegram_usernames",
                     "enabled",
                     "telegram_update_offset",
                 ),
@@ -135,6 +136,7 @@ class BotAdmin(admin.ModelAdmin):
         "webhook_enabled_at",
         "webhook_disabled_at",
         "telegram_update_offset",
+        "telegram_usernames",
         "updated_at",
         "created_at",
     )

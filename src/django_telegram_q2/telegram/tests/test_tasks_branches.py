@@ -8,7 +8,7 @@ from aiogram.exceptions import (
     TelegramServerError,
 )
 from aiogram.methods import GetUpdates, SetMessageReaction
-from aiogram.types import Update, WebhookInfo
+from aiogram.types import BotFullInfo, Update, WebhookInfo
 from aiogram.utils.serialization import deserialize_telegram_object_to_python
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -64,12 +64,41 @@ def make_webhook_info(
     url: str = "",
     pending: int = 0,
     last_error: str | None = None,
+    allowed_updates: list[str] | None = None,
 ) -> WebhookInfo:
     return WebhookInfo(
         url=url,
         has_custom_certificate=False,
         pending_update_count=pending,
         last_error_message=last_error,
+        allowed_updates=allowed_updates,
+    )
+
+
+def make_bot_info(
+    username: str | None = "TaskBot",
+    *,
+    active_usernames: list[str] | None = None,
+) -> BotFullInfo:
+    """Build the ``getMe`` result of the installed aiogram version."""
+    return BotFullInfo(
+        id=123,
+        is_bot=True,
+        first_name="Task Bot",
+        can_join_groups=True,
+        can_read_all_group_messages=False,
+        supports_guest_queries=False,
+        supports_inline_queries=False,
+        needs_inline_query_location=False,
+        can_connect_to_business=False,
+        has_main_web_app=False,
+        has_topics_enabled=False,
+        allows_users_to_create_topics=False,
+        has_topic_sidebar=False,
+        can_manage_bots=False,
+        supports_join_request_queries=False,
+        username=username,
+        active_usernames=active_usernames,
     )
 
 
@@ -80,6 +109,7 @@ class PipelineTaskBranchTests(TestCase):
         cls.bot = Bot.objects.create(
             name="task-bot",
             telegram_api_token=_TOKEN,
+            telegram_usernames=["TaskBot"],
         )
 
     @patch(
@@ -144,7 +174,11 @@ class PipelineTaskBranchTests(TestCase):
         get_updates.assert_awaited_once()
         self.assertEqual(
             get_updates.await_args.kwargs,
-            {"offset": None, "timeout": 10},
+            {
+                "offset": None,
+                "timeout": 10,
+                "allowed_updates": ["message", "callback_query"],
+            },
         )
 
     @patch(
@@ -267,6 +301,16 @@ class WebhookManagementTests(TestCase):
             telegram_api_token=_TOKEN,
         )
 
+    def setUp(self):
+        # telegram_setup always calls getMe, so every setup test needs it.
+        patcher = patch(
+            "aiogram.Bot.get_me",
+            autospec=True,
+            return_value=make_bot_info("WebhookBot"),
+        )
+        self.get_me = patcher.start()
+        self.addCleanup(patcher.stop)
+
     @override_settings(BASE_URL="https://example.com")
     @patch("aiogram.Bot.get_webhook_info", autospec=True)
     @patch("aiogram.Bot.set_webhook", autospec=True, return_value=True)
@@ -287,15 +331,24 @@ class WebhookManagementTests(TestCase):
                 "url": "https://example.com/webhook/",
                 "secret_token": self.bot.webhook_secret,
                 "drop_pending_updates": False,
-                "allowed_updates": ["message"],
+                "allowed_updates": ["message", "callback_query"],
             },
         )
         self.assertIsNotNone(self.bot.webhook_enabled_at)
         self.assertIsNone(self.bot.webhook_disabled_at)
+        self.assertEqual(self.bot.telegram_usernames, ["WebhookBot"])
 
     @override_settings(BASE_URL="https://example.com")
+    @patch(
+        "django_telegram_q2.telegram.tasks.fetch_bot_usernames",
+        return_value=["WebhookBot"],
+    )
     @patch("django_telegram_q2.telegram.tasks.run_bot")
-    def test_setup_manages_multiple_bots_with_separate_tokens(self, run_bot):
+    def test_setup_manages_multiple_bots_with_separate_tokens(
+        self,
+        run_bot,
+        fetch_usernames,
+    ):
         second_bot = Bot.objects.create(
             name="webhook-bot-2",
             telegram_api_token=_OTHER_TOKEN,
@@ -306,6 +359,10 @@ class WebhookManagementTests(TestCase):
 
         telegram_setup()
 
+        self.assertEqual(
+            [call.args[0].pk for call in fetch_usernames.call_args_list],
+            [self.bot.pk, second_bot.pk],
+        )
         self.assertEqual(
             [call.args[0] for call in run_bot.call_args_list],
             [self.bot.telegram_api_token, second_bot.telegram_api_token],
@@ -357,6 +414,132 @@ class WebhookManagementTests(TestCase):
         self.bot.refresh_from_db()
         self.assertIsNone(self.bot.webhook_enabled_at)
         self.assertIsNotNone(self.bot.webhook_disabled_at)
+
+    @override_settings(BASE_URL="https://example.com")
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
+    def test_webhook_re_registers_when_allowed_updates_are_stale(
+        self,
+        mock_set,
+        mock_info,
+    ):
+        mock_info.return_value = make_webhook_info(
+            url="https://example.com/webhook/",
+            pending=0,
+            allowed_updates=["message"],
+        )
+
+        telegram_setup()
+
+        mock_set.assert_awaited_once()
+        self.assertEqual(
+            mock_set.await_args.kwargs["allowed_updates"],
+            ["message", "callback_query"],
+        )
+
+    @override_settings(BASE_URL="https://example.com")
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
+    def test_webhook_accepts_a_wider_allowed_updates_set(
+        self,
+        mock_set,
+        mock_info,
+    ):
+        mock_info.return_value = make_webhook_info(
+            url="https://example.com/webhook/",
+            pending=0,
+            allowed_updates=["message", "callback_query", "edited_message"],
+        )
+
+        telegram_setup()
+
+        mock_set.assert_not_awaited()
+        self.bot.refresh_from_db()
+        self.assertIsNotNone(self.bot.webhook_enabled_at)
+
+    @override_settings(BASE_URL="https://example.com")
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
+    def test_setup_skips_a_bot_without_an_identity(
+        self,
+        mock_set,
+        mock_info,
+    ):
+        self.get_me.side_effect = TelegramServerError(GetUpdates(), "telegram down")
+
+        telegram_setup()
+
+        mock_info.assert_not_awaited()
+        mock_set.assert_not_awaited()
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_usernames, [])
+        self.assertIsNone(self.bot.webhook_enabled_at)
+
+    @override_settings(BASE_URL="https://example.com")
+    @patch("django_telegram_q2.telegram.tasks.logger")
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
+    def test_setup_skips_a_bot_whose_get_me_reports_no_username(
+        self,
+        mock_set,
+        mock_info,
+        logger,
+    ):
+        self.get_me.return_value = make_bot_info(username=None, active_usernames=[])
+
+        telegram_setup()
+
+        mock_info.assert_not_awaited()
+        mock_set.assert_not_awaited()
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_usernames, [])
+        logger.warning.assert_called()
+
+    @override_settings(BASE_URL="https://example.com")
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
+    def test_setup_replaces_the_stored_usernames(
+        self,
+        mock_set,
+        mock_info,
+    ):
+        self.bot.telegram_usernames = ["OldBot"]
+        self.bot.save()
+        self.get_me.return_value = make_bot_info(
+            "NewBot",
+            active_usernames=["NewBot", "AltNewBot"],
+        )
+        mock_info.return_value = make_webhook_info(
+            url="https://example.com/webhook/", pending=0
+        )
+
+        telegram_setup()
+
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_usernames, ["NewBot", "AltNewBot"])
+        mock_set.assert_not_awaited()
+
+    @override_settings(BASE_URL="https://example.com")
+    @patch("aiogram.Bot.get_webhook_info", autospec=True)
+    @patch("aiogram.Bot.set_webhook", autospec=True)
+    def test_setup_keeps_the_identity_when_get_me_fails(
+        self,
+        mock_set,
+        mock_info,
+    ):
+        self.bot.telegram_usernames = ["WebhookBot"]
+        self.bot.save()
+        self.get_me.side_effect = TelegramServerError(GetUpdates(), "telegram down")
+        mock_info.return_value = make_webhook_info(
+            url="https://example.com/webhook/", pending=0
+        )
+
+        telegram_setup()
+
+        mock_info.assert_awaited_once()
+        mock_set.assert_not_awaited()
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_usernames, ["WebhookBot"])
 
     @override_settings(BASE_URL="https://example.com")
     @patch("aiogram.Bot.get_webhook_info", autospec=True)

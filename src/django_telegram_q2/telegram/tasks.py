@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 from aiogram import Bot as TelegramBot
 from aiogram.exceptions import TelegramAPIError, TelegramConflictError
-from aiogram.types import ReactionTypeEmoji
+from aiogram.types import ReactionTypeEmoji, WebhookInfo
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import transaction
@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 DELIVERY_TASK_FUNC = "django_telegram_q2.telegram.tasks.telegram_deliver"
 ACK_TASK_FUNC = "django_telegram_q2.telegram.tasks.telegram_ack"
+
+# Update types both transports must deliver. Commands are ordinary messages
+# with a ``bot_command`` entity, so there is no separate update type for them.
+ALLOWED_UPDATES = ("message", "callback_query")
 
 
 def enqueue_ack_chain(job_pk: int) -> None:
@@ -113,6 +117,56 @@ def enqueue_next_delivery(job_pk: int) -> None:
     _enqueue_next_stage(job_pk, delivery=True)
 
 
+def _webhook_receives_allowed_updates(info: WebhookInfo) -> bool:
+    """Return whether the registered webhook delivers every supported update.
+
+    Telegram reports no explicit list when the webhook accepts its default
+    set, which already includes messages and callback queries. An explicit list
+    from an earlier registration may contain only ``message``, in which case
+    the webhook must be registered again.
+    """
+    if info.allowed_updates is None:
+        return True
+    return set(ALLOWED_UPDATES).issubset(info.allowed_updates)
+
+
+def fetch_bot_usernames(bot: Bot) -> list[str]:
+    """Return the bot's Telegram usernames as reported by ``getMe``.
+
+    ``Bot.usernames()`` asks ``getMe`` for the main username and the active
+    usernames of the bot, keeps the original spelling, and removes duplicates
+    case-insensitively. Nothing is invented when Telegram reports no username.
+    """
+    usernames: tuple[str, ...] = run_bot(
+        bot.telegram_api_token,
+        lambda telegram_bot: telegram_bot.usernames(),
+    )
+    return list(usernames)
+
+
+def refresh_bot_identity(bot: Bot) -> bool:
+    """Fetch and store the bot's usernames; return whether they are known.
+
+    A failed ``getMe`` keeps the previously stored identity, so a temporary API
+    error never disables intake for an already identified bot. A bot without a
+    verified identity accepts no events at all.
+    """
+    try:
+        usernames = fetch_bot_usernames(bot)
+    except Exception as exc:
+        logger.warning("Bot %s: getMe failed: %s", bot.id, exc, exc_info=settings.DEBUG)
+        return bool(bot.telegram_usernames)
+
+    Bot.objects.filter(pk=bot.pk).update(
+        telegram_usernames=usernames,
+        updated_at=timezone.now(),
+    )
+    bot.telegram_usernames = usernames
+    if not usernames:
+        logger.warning("Bot %s: getMe returned no username", bot.id)
+    return bool(usernames)
+
+
 def _manage_webhook_for_bot(bot: Bot) -> bool:
     """Check webhook health and register / heal / fallback. Returns True if healthy."""
     # Respect cooldown - skip API calls entirely if recently fell back.
@@ -133,11 +187,16 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
     current_url = info.url
     pending = info.pending_update_count
     last_error = info.last_error_message
+    # A webhook registered by an earlier release still only delivers
+    # ``message``. Treat it as unhealthy so setWebhook below installs the
+    # current allowed_updates instead of leaving callback queries undelivered.
+    allowed = _webhook_receives_allowed_updates(info)
 
     is_healthy = (
         current_url == expected_url
         and pending < settings.WEBHOOK_FALLBACK_PENDING_THRESHOLD
         and not last_error
+        and allowed
     )
 
     if is_healthy:
@@ -149,7 +208,7 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
         return True
 
     # Register or fix webhook
-    if current_url != expected_url or last_error:
+    if current_url != expected_url or last_error or not allowed:
         try:
             run_bot(
                 bot.telegram_api_token,
@@ -157,7 +216,7 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
                     url=expected_url,
                     secret_token=bot.webhook_secret,
                     drop_pending_updates=False,
-                    allowed_updates=["message"],
+                    allowed_updates=list(ALLOWED_UPDATES),
                 ),
             )
             Bot.objects.filter(pk=bot.pk).update(
@@ -188,13 +247,19 @@ def _manage_webhook_for_bot(bot: Bot) -> bool:
 
 
 def telegram_ack(job_id: int) -> None:
-    """Finish the ACK attempt of a Job and react to its source message.
+    """Finish the ACK attempt of a Job and acknowledge its source event.
 
-    The attempt always records ``ack_finished_at``: when the reaction is set,
-    when Telegram rejects the request, when ACK is disabled, when the Job has
-    no message to react to, and when the reaction was already cleaned up after
-    delivery. Processing depends on the attempt finishing, never on the Bot API
-    call succeeding.
+    The attempt always records ``ack_finished_at``: when the acknowledgement
+    was sent, when Telegram rejected the request, when ACK is disabled, when
+    the Job has no message to react to, and when the reaction was already
+    cleaned up after delivery. Processing depends on the attempt finishing,
+    never on the Bot API call succeeding.
+
+    A message or command Job is acknowledged with the service reaction on its
+    source message. A callback query Job is acknowledged with
+    ``answerCallbackQuery``: no reaction is set on a message that carries an
+    inline keyboard, the answer has no automatic text or alert, and it does not
+    depend on ``TELEGRAM_ACK_REACTION``.
 
     Concurrency and replay are handled by locking the Job row without waiting:
     a duplicate or stale chain finds the row already claimed or already
@@ -250,7 +315,13 @@ def telegram_ack(job_id: int) -> None:
 
 
 def telegram_setup() -> None:
-    """Manage webhook lifecycle for enabled Telegram bots."""
+    """Fetch bot identities and manage the webhook lifecycle.
+
+    The identity is fetched for every enabled bot regardless of the transport,
+    because commands are matched against the bot's usernames and events must
+    not be accepted before the identity of a (possibly replaced) token is
+    known.
+    """
     try:
         # Clean up webhooks for disabled bots.
         # Done here rather than on Bot.save to avoid adding Telegram API calls
@@ -270,6 +341,11 @@ def telegram_setup() -> None:
 
         for bot in Bot.objects.filter(enabled=True):
             try:
+                if not refresh_bot_identity(bot):
+                    # Intake stays blocked until getMe succeeds, so neither a
+                    # webhook nor polling may be started for this bot.
+                    continue
+
                 if not getattr(settings, "BASE_URL", ""):
                     continue
 
@@ -288,7 +364,7 @@ def telegram_setup() -> None:
 
 
 def telegram_ingest() -> None:
-    """Poll Telegram for updates and create Jobs from inbound messages."""
+    """Poll Telegram for updates and create Jobs from inbound events."""
     try:
         for bot in Bot.objects.filter(enabled=True):
             try:
@@ -297,6 +373,13 @@ def telegram_ingest() -> None:
                     and bot.webhook_enabled_at
                     and not bot.webhook_disabled_at
                 ):
+                    continue
+
+                # Polling is another intake transport, so it needs the same
+                # verified identity as the webhook. telegram_setup refreshes it
+                # periodically; this only covers a bot whose identity is still
+                # missing, for example right after a token change.
+                if not bot.telegram_usernames and not refresh_bot_identity(bot):
                     continue
 
                 # Lightweight lock on the Bot row: skip_locked=True avoids
@@ -316,6 +399,7 @@ def telegram_ingest() -> None:
                     lambda telegram_bot: telegram_bot.get_updates(
                         offset=offset,
                         timeout=10,
+                        allowed_updates=list(ALLOWED_UPDATES),
                     ),
                 )
                 if not updates:
