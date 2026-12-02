@@ -16,8 +16,10 @@ from django.utils import timezone
 from ..intake import accept_telegram_update
 from ..models import Bot, IntakeBuffer, Job, TelegramUpdateReceipt
 from ..tasks import (
+    credentials_usable,
     refresh_bot_identity,
     telegram_ack,
+    telegram_deliver,
     telegram_ingest,
     telegram_setup,
 )
@@ -478,14 +480,14 @@ class WebhookManagementTests(TestCase):
 
     @override_settings(BASE_URL="https://example.com")
     @patch(
-        "django_telegram_q2.telegram.tasks.fetch_bot_usernames",
-        return_value=["WebhookBot"],
+        "django_telegram_q2.telegram.tasks.fetch_bot_identity",
+        return_value=(123, ["WebhookBot"]),
     )
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_setup_manages_multiple_bots_with_separate_tokens(
         self,
         run_bot,
-        fetch_usernames,
+        fetch_identity,
     ):
         second_bot = Bot.objects.create(
             name="webhook-bot-2",
@@ -498,7 +500,7 @@ class WebhookManagementTests(TestCase):
         telegram_setup()
 
         self.assertEqual(
-            [call.args[0].pk for call in fetch_usernames.call_args_list],
+            [call.args[0].pk for call in fetch_identity.call_args_list],
             [self.bot.pk, second_bot.pk],
         )
         self.assertEqual(
@@ -633,8 +635,8 @@ class WebhookManagementTests(TestCase):
         self.assertEqual(self.bot.telegram_usernames, [])
         logger.warning.assert_called()
 
-    @patch("django_telegram_q2.telegram.tasks.fetch_bot_usernames")
-    def test_identity_from_a_replaced_token_is_discarded(self, fetch_usernames):
+    @patch("django_telegram_q2.telegram.tasks.fetch_bot_identity")
+    def test_identity_from_a_replaced_token_is_discarded(self, fetch_identity):
         self.bot.telegram_usernames = []
         self.bot.save()
 
@@ -643,9 +645,9 @@ class WebhookManagementTests(TestCase):
                 telegram_api_token=_OTHER_TOKEN,
                 telegram_usernames=[],
             )
-            return ["StaleBot"]
+            return (123, ["StaleBot"])
 
-        fetch_usernames.side_effect = replace_token
+        fetch_identity.side_effect = replace_token
 
         self.assertFalse(refresh_bot_identity(self.bot))
         self.bot.refresh_from_db()
@@ -661,7 +663,7 @@ class WebhookManagementTests(TestCase):
         def replace_token(token, _action):
             calls.append(token)
             if len(calls) == 1:
-                return ("WebhookBot",)
+                return (123, ["WebhookBot"])
             if len(calls) == 2:
                 # The token changes while getWebhookInfo is in flight.
                 Bot.objects.filter(pk=self.bot.pk).update(
@@ -692,7 +694,7 @@ class WebhookManagementTests(TestCase):
         def replace_token(token, action):
             calls.append(token)
             if len(calls) == 1:
-                return ("WebhookBot",)
+                return (123, ["WebhookBot"])
             if len(calls) == 2:
                 return make_webhook_info(url="")
             if len(calls) == 3:
@@ -713,9 +715,16 @@ class WebhookManagementTests(TestCase):
     def test_disabled_bot_state_is_not_written_after_a_token_change(self, run_bot):
         self.bot.enabled = False
         self.bot.webhook_enabled_at = self.now
+        self.bot.telegram_bot_id = 123
+        self.bot.telegram_usernames = ["WebhookBot"]
         self.bot.save()
+        calls: list[str] = []
 
         def replace_token(token, _action):
+            calls.append(token)
+            if len(calls) == 1:
+                return (123, ["WebhookBot"])
+            # The token changes while deleteWebhook is in flight.
             Bot.objects.filter(pk=self.bot.pk).update(telegram_api_token=_OTHER_TOKEN)
             return True
 
@@ -724,6 +733,7 @@ class WebhookManagementTests(TestCase):
         telegram_setup()
 
         self.bot.refresh_from_db()
+        self.assertEqual(len(calls), 2)
         self.assertIsNotNone(self.bot.webhook_enabled_at)
 
     @override_settings(BASE_URL="https://example.com")
@@ -1202,3 +1212,175 @@ class IntakeFlushTests(TestCase):
         _flush_due_buffer(buffer.pk)
 
         self.assertFalse(Job.objects.exists())
+
+
+class BotIdentityRefreshTests(TestCase):
+    """The Bot record is bound to exactly one Telegram bot id."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="bound-bot",
+            telegram_api_token=_TOKEN,
+        )
+
+    def refresh(
+        self,
+        telegram_bot_id: int,
+        usernames: tuple[str, ...] = ("BoundBot",),
+    ) -> bool:
+        with patch(
+            "django_telegram_q2.telegram.tasks.fetch_bot_identity",
+            return_value=(telegram_bot_id, list(usernames)),
+        ):
+            return refresh_bot_identity(self.bot)
+
+    def test_first_get_me_binds_the_telegram_bot_id(self):
+        self.assertTrue(self.refresh(111))
+
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_bot_id, 111)
+        self.assertEqual(self.bot.telegram_usernames, ["BoundBot"])
+        self.assertTrue(self.bot.credentials_confirmed)
+
+    def test_token_rotation_of_the_same_bot_keeps_binding_and_history(self):
+        self.assertTrue(self.refresh(111, ("FirstBot",)))
+        receipt = TelegramUpdateReceipt.objects.create(bot=self.bot, update_id=1)
+        job = Job.objects.create(
+            bot=self.bot,
+            chat_id=1,
+            user_id=1,
+            message_id=1,
+            raw_input=[],
+        )
+        self.bot.telegram_update_offset = 42
+        self.bot.webhook_enabled_at = timezone.now()
+        self.bot.save()
+
+        self.bot.telegram_api_token = _OTHER_TOKEN
+        self.bot.save()
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_bot_id, 111)
+        self.assertEqual(self.bot.telegram_usernames, [])
+        self.assertFalse(self.bot.credentials_confirmed)
+
+        self.assertTrue(self.refresh(111, ("SecondBot",)))
+
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_bot_id, 111)
+        self.assertEqual(self.bot.telegram_usernames, ["SecondBot"])
+        self.assertEqual(self.bot.telegram_update_offset, 42)
+        self.assertIsNotNone(self.bot.webhook_enabled_at)
+        self.assertTrue(TelegramUpdateReceipt.objects.filter(pk=receipt.pk).exists())
+        self.assertTrue(Job.objects.filter(pk=job.pk).exists())
+
+    @patch("django_telegram_q2.telegram.tasks.logger")
+    def test_another_telegram_bot_is_refused(self, logger):
+        self.assertTrue(self.refresh(111, ("BoundBot",)))
+
+        self.assertFalse(self.refresh(222, ("OtherBot",)))
+
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_bot_id, 111)
+        self.assertEqual(self.bot.telegram_usernames, [])
+        logger.error.assert_called_once()
+        self.assertNotIn(_TOKEN, str(logger.error.call_args))
+        self.assertNotIn(_TOKEN, logger.error.call_args.args[0])
+
+    def test_mismatch_blocks_intake_and_telegram_calls(self):
+        self.assertTrue(self.refresh(111, ("BoundBot",)))
+        self.assertFalse(self.refresh(222, ("OtherBot",)))
+
+        self.assertEqual(
+            accept_telegram_update(self.bot, make_update(100)),
+            "unavailable",
+        )
+        self.assertFalse(credentials_usable(self.bot))
+
+        job = Job.objects.create(
+            bot=self.bot,
+            chat_id=1,
+            user_id=1,
+            message_id=1,
+            raw_input=[],
+            raw_output=[],
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+        )
+        with patch("django_telegram_q2.telegram.tasks.run_bot") as run_bot:
+            telegram_ack(job.pk)
+            telegram_deliver(job_pk=job.pk)
+        run_bot.assert_not_called()
+
+        job.refresh_from_db()
+        self.assertIsNone(job.ack_finished_at)
+        self.assertIsNone(job.delivery_started_at)
+
+        with patch(
+            "django_telegram_q2.telegram.tasks.fetch_bot_identity",
+            return_value=(222, ["OtherBot"]),
+        ):
+            with patch("django_telegram_q2.telegram.tasks.run_bot") as run_bot:
+                telegram_ingest()
+        run_bot.assert_not_called()
+
+    @override_settings(BASE_URL="https://example.com")
+    def test_mismatch_does_not_register_a_webhook(self):
+        self.bot.telegram_bot_id = 111
+        self.bot.save()
+        with patch(
+            "django_telegram_q2.telegram.tasks.fetch_bot_identity",
+            return_value=(222, ["OtherBot"]),
+        ):
+            with patch("django_telegram_q2.telegram.tasks.run_bot") as run_bot:
+                telegram_setup()
+
+        run_bot.assert_not_called()
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_bot_id, 111)
+        self.assertIsNone(self.bot.webhook_enabled_at)
+
+    @patch("django_telegram_q2.telegram.tasks.fetch_bot_identity")
+    def test_a_deleted_bot_discards_the_identity(self, fetch_identity):
+        def delete_bot(*_args, **_kwargs):
+            Bot.objects.filter(pk=self.bot.pk).delete()
+            return (111, ["BoundBot"])
+
+        fetch_identity.side_effect = delete_bot
+
+        self.assertFalse(refresh_bot_identity(self.bot))
+
+    @patch("django_telegram_q2.telegram.tasks.fetch_bot_identity")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    @patch("django_telegram_q2.telegram.tasks.logger")
+    def test_disabled_bot_cleanup_skips_unconfirmed_credentials(
+        self,
+        logger,
+        run_bot,
+        fetch_identity,
+    ):
+        self.bot.enabled = False
+        self.bot.webhook_enabled_at = timezone.now()
+        self.bot.telegram_bot_id = 111
+        self.bot.telegram_usernames = []
+        self.bot.save()
+        fetch_identity.return_value = (222, ["OtherBot"])
+
+        telegram_setup()
+
+        run_bot.assert_not_called()
+        logger.warning.assert_called()
+        self.bot.refresh_from_db()
+        self.assertIsNotNone(self.bot.webhook_enabled_at)
+
+    def test_returning_the_correct_token_restores_the_identity(self):
+        self.assertTrue(self.refresh(111, ("BoundBot",)))
+        self.assertFalse(self.refresh(222, ("OtherBot",)))
+
+        self.bot.telegram_api_token = _OTHER_TOKEN
+        self.bot.save()
+        self.assertTrue(self.refresh(111, ("RestoredBot",)))
+
+        self.bot.refresh_from_db()
+        self.assertEqual(self.bot.telegram_bot_id, 111)
+        self.assertEqual(self.bot.telegram_usernames, ["RestoredBot"])
+        self.assertTrue(credentials_usable(self.bot))

@@ -59,7 +59,9 @@ class BotIdentityTests(TestCase):
     def test_new_bot_has_no_identity(self):
         bot = Bot.objects.create(name="new-bot", telegram_api_token="token")
 
+        self.assertIsNone(bot.telegram_bot_id)
         self.assertEqual(bot.telegram_usernames, [])
+        self.assertFalse(bot.credentials_confirmed)
 
     def test_saving_without_a_token_change_keeps_the_identity(self):
         bot = self.create_bot()
@@ -72,13 +74,17 @@ class BotIdentityTests(TestCase):
 
     def test_replacing_the_token_invalidates_the_identity(self):
         bot = self.create_bot()
+        bot.telegram_bot_id = 111
+        bot.save()
 
         bot.telegram_api_token = "second-token"
         bot.save()
 
         bot.refresh_from_db()
         self.assertEqual(bot.telegram_api_token, "second-token")
+        self.assertEqual(bot.telegram_bot_id, 111)
         self.assertEqual(bot.telegram_usernames, [])
+        self.assertFalse(bot.credentials_confirmed)
 
     def test_replacing_the_token_with_update_fields_invalidates_the_identity(
         self,
