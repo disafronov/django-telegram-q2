@@ -521,6 +521,7 @@ class DeliveryIntegrationTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.delivery_cursor, 0)
         self.assertIn("bad request", job.delivery_error)
+        self.assertEqual(job.delivery_attempt_count, 1)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertIsNone(job.delivery_next_retry_at)
         self.assertEqual(len(transport.sessions), 1)
@@ -754,6 +755,7 @@ class DeliveryIntegrationTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.delivery_cursor, 0)
         self.assertIn("bad request", job.delivery_error)
+        self.assertEqual(job.delivery_attempt_count, 1)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertTrue(transport.sessions[0].closed)
 

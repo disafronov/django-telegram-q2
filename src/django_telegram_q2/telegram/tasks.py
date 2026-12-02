@@ -294,6 +294,23 @@ def _schedule_delivery_retry(job_pk: int, run_at: datetime) -> None:
     )
 
 
+def _stored_delivery_attempt_count(job_pk: int) -> int:
+    """Read the persisted failed-attempt counter for the current operation.
+
+    The Job instance is loaded once when delivery is claimed, while
+    ``_persist_delivery_cursor`` clears the counter in the database after every
+    confirmed operation. The stored value is authoritative, so the next
+    operation always starts with its own retry budget.
+    """
+    rows = Job.objects.filter(pk=job_pk).values_list(
+        "delivery_attempt_count",
+        flat=True,
+    )[:1]
+    # The Job may have been deleted while delivery was running; summing the
+    # optional single row yields 0 without an explicit branch.
+    return sum(rows)
+
+
 def _schedule_transient_delivery_retry(
     job: Job,
     exc: Exception,
@@ -331,15 +348,21 @@ def _schedule_transient_delivery_retry(
     )
 
 
-def _record_terminal_delivery_failure(job: Job, exc: Exception) -> None:
+def _record_terminal_delivery_failure(
+    job: Job,
+    exc: Exception,
+    attempt_count: int,
+) -> None:
     """Persist a permanent failure without scheduling a retry.
 
-    The cursor and the attempt counter are preserved, so a manual retry resumes
-    exactly where delivery stopped and the consumed retry budget stays visible.
+    ``attempt_count`` counts the failed attempt just made, so the counter keeps
+    one meaning whether or not a retry follows. The cursor is preserved, so a
+    manual retry resumes exactly where delivery stopped.
     """
     now = timezone.now()
     Job.objects.filter(pk=job.pk).update(
         delivery_error=sanitize_error(str(exc)),
+        delivery_attempt_count=attempt_count,
         delivery_finished_at=now,
         delivery_next_retry_at=None,
         updated_at=now,
@@ -451,7 +474,10 @@ def telegram_deliver(job_pk: int | None = None) -> None:
 
                 run_bot(token, _deliver)
     except Exception as exc:
-        attempt_count = job.delivery_attempt_count + 1
+        # Read the persisted counter: a confirmed operation cleared it after the
+        # Job instance was loaded, so the in-memory value may belong to a
+        # previous operation and its spent retry budget.
+        attempt_count = _stored_delivery_attempt_count(job.pk) + 1
         if is_transient_error(exc) and policy.should_retry(attempt_count):
             _schedule_transient_delivery_retry(job, exc, policy, attempt_count)
             # Handled: returning normally prevents the Q2 broker from
@@ -461,7 +487,7 @@ def telegram_deliver(job_pk: int | None = None) -> None:
         logger.error(
             "Delivery: job %d failed: %s", job.pk, exc, exc_info=settings.DEBUG
         )
-        _record_terminal_delivery_failure(job, exc)
+        _record_terminal_delivery_failure(job, exc, attempt_count)
         raise
 
     Job.objects.filter(pk=job.pk).update(

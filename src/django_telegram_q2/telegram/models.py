@@ -138,9 +138,9 @@ class Job(models.Model):
     # JSON list of serialized aiogram TelegramMethod payloads; [] is success.
     raw_output = models.JSONField(null=True, blank=True)
     delivery_cursor = models.PositiveIntegerField(default=0)
-    # Failed delivery attempts recorded for the operation at delivery_cursor.
-    # Reset by a confirmed operation, a manual retry, or a new processing
-    # result; a terminal failure keeps the value for the admin.
+    # Failed delivery attempts for the operation at delivery_cursor, including
+    # the attempt that ended as terminal. Reset by a confirmed operation, a
+    # manual retry, or a new processing result.
     delivery_attempt_count = models.PositiveIntegerField(default=0)
     # Earliest time the next delivery attempt may run; NULL means no retry is
     # scheduled. ready_for_delivery() enforces it for every selection path.
