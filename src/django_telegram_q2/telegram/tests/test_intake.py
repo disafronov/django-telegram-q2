@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from aiogram.types import Update
@@ -650,21 +651,65 @@ class PerBotIntakeSettingsTests(TestCase):
         self.assertEqual(self.job_texts(), [["buffered"], ["immediate"]])
         self.assertFalse(IntakeBuffer.objects.filter(flushed_at__isnull=True))
 
-    def test_grouping_uses_the_telegram_message_clock(self):
+    def test_grouping_uses_the_acceptance_clock(self):
         bot = self.create_bot("clock-bot", intake_debounce_seconds=10)
 
-        accept_telegram_update(bot, message_update(100, date=1000, text="first"))
-        accept_telegram_update(bot, message_update(101, date=1005, text="second"))
+        # The Telegram timestamps are far apart and even reversed; only the
+        # local acceptance time may decide the group.
+        accept_telegram_update(bot, message_update(100, date=999999999, text="first"))
+        accept_telegram_update(bot, message_update(101, date=1000, text="second"))
 
         self.assertFalse(Job.objects.exists())
         buffer = IntakeBuffer.objects.get()
         self.assertEqual(update_texts(buffer.updates), ["first", "second"])
 
-    def test_grouping_boundary_is_inclusive_for_the_message_clock(self):
-        bot = self.create_bot("boundary-bot", intake_debounce_seconds=10)
+    def test_delayed_message_is_grouped_by_acceptance_time(self):
+        bot = self.create_bot("delayed-bot", intake_debounce_seconds=10)
+        now_ts = int(timezone.now().timestamp())
 
-        accept_telegram_update(bot, message_update(100, date=1000, text="first"))
-        accept_telegram_update(bot, message_update(101, date=1010, text="second"))
+        accept_telegram_update(
+            bot,
+            message_update(100, date=now_ts - 3600, text="delayed"),
+        )
+        accept_telegram_update(
+            bot,
+            message_update(101, date=now_ts, text="fresh"),
+        )
+
+        self.assertFalse(Job.objects.exists())
+        self.assertEqual(
+            update_texts(IntakeBuffer.objects.get().updates),
+            ["delayed", "fresh"],
+        )
+
+    def test_grouping_ignores_equal_and_out_of_order_message_timestamps(self):
+        bot = self.create_bot("timestamps-bot", intake_debounce_seconds=10)
+
+        accept_telegram_update(bot, message_update(100, date=2000, text="first"))
+        accept_telegram_update(bot, message_update(101, date=2000, text="same"))
+        accept_telegram_update(bot, message_update(102, date=1000, text="older"))
+
+        self.assertFalse(Job.objects.exists())
+        self.assertEqual(
+            update_texts(IntakeBuffer.objects.get().updates),
+            ["first", "same", "older"],
+        )
+
+    def test_message_just_before_the_interval_is_grouped(self):
+        bot = self.create_bot("just-before-bot", intake_debounce_seconds=10)
+        started = timezone.now()
+
+        with patch(
+            "django_telegram_q2.telegram.intake.timezone.now",
+            return_value=started,
+        ):
+            accept_telegram_update(bot, message_update(100, text="first"))
+
+        with patch(
+            "django_telegram_q2.telegram.intake.timezone.now",
+            return_value=started + timedelta(seconds=10) - timedelta(microseconds=1),
+        ):
+            accept_telegram_update(bot, message_update(101, text="second"))
 
         self.assertFalse(Job.objects.exists())
         self.assertEqual(
@@ -672,11 +717,43 @@ class PerBotIntakeSettingsTests(TestCase):
             ["first", "second"],
         )
 
-    def test_message_beyond_the_message_window_starts_a_new_buffer(self):
-        bot = self.create_bot("split-bot", intake_debounce_seconds=10)
+    def test_message_at_the_interval_starts_a_new_buffer(self):
+        bot = self.create_bot("boundary-bot", intake_debounce_seconds=10)
+        started = timezone.now()
 
-        accept_telegram_update(bot, message_update(100, date=1000, text="first"))
-        accept_telegram_update(bot, message_update(101, date=1011, text="second"))
+        with patch(
+            "django_telegram_q2.telegram.intake.timezone.now",
+            return_value=started,
+        ):
+            accept_telegram_update(bot, message_update(100, text="first"))
+
+        with patch(
+            "django_telegram_q2.telegram.intake.timezone.now",
+            return_value=started + timedelta(seconds=10),
+        ):
+            accept_telegram_update(bot, message_update(101, text="second"))
+
+        self.assertEqual(self.job_texts(), [["first"]])
+        self.assertEqual(
+            update_texts(IntakeBuffer.objects.get(flushed_at__isnull=True).updates),
+            ["second"],
+        )
+
+    def test_message_beyond_the_acceptance_window_starts_a_new_buffer(self):
+        bot = self.create_bot("split-bot", intake_debounce_seconds=10)
+        started = timezone.now()
+
+        with patch(
+            "django_telegram_q2.telegram.intake.timezone.now",
+            return_value=started,
+        ):
+            accept_telegram_update(bot, message_update(100, date=2000, text="first"))
+
+        with patch(
+            "django_telegram_q2.telegram.intake.timezone.now",
+            return_value=started + timedelta(seconds=11),
+        ):
+            accept_telegram_update(bot, message_update(101, date=1000, text="second"))
 
         self.assertEqual(self.job_texts(), [["first"]])
         self.assertEqual(
@@ -687,22 +764,24 @@ class PerBotIntakeSettingsTests(TestCase):
     def test_periodic_flush_applies_each_bot_window(self):
         slow = self.create_bot("slow-bot", intake_debounce_seconds=3600)
         immediate = self.create_bot("eventual-bot")
-        now_ts = int(timezone.now().timestamp())
+        now = timezone.now()
+        # A far-future message timestamp must not make the slow buffer due.
+        future_ts = int((now + timedelta(hours=1)).timestamp())
         slow_buffer = IntakeBuffer.objects.create(
             bot=slow,
             chat_id=1,
             user_id=1,
             updates=[stored_update(100, "slow")],
-            last_message_ts=now_ts,
-            last_received_at=timezone.now(),
+            last_message_ts=future_ts,
+            last_received_at=now,
         )
         immediate_buffer = IntakeBuffer.objects.create(
             bot=immediate,
             chat_id=1,
             user_id=1,
             updates=[stored_update(101, "immediate")],
-            last_message_ts=now_ts - 60,
-            last_received_at=timezone.now(),
+            last_message_ts=future_ts,
+            last_received_at=now - timedelta(seconds=60),
         )
 
         from ..tasks import telegram_flush_intake_buffers
@@ -722,8 +801,8 @@ class PerBotIntakeSettingsTests(TestCase):
             chat_id=1,
             user_id=1,
             updates=[stored_update(100, "pending")],
-            last_message_ts=int(timezone.now().timestamp()) - 60,
-            last_received_at=timezone.now(),
+            last_message_ts=int((timezone.now() + timedelta(hours=1)).timestamp()),
+            last_received_at=timezone.now() - timedelta(seconds=60),
         )
 
         bot.intake_debounce_seconds = 0

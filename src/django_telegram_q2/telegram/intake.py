@@ -10,7 +10,6 @@ under the subscriber's intake lock.
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
 from functools import partial
 from typing import Any, Literal
 
@@ -231,8 +230,10 @@ def _create_open_buffer(
 ) -> IntakeBuffer:
     """Create the open buffer of a subscriber holding one event.
 
-    ``last_message_ts`` is the Telegram time that decides grouping and flush
-    readiness; ``last_received_at`` is recorded here for observability only.
+    ``last_received_at`` is the acceptance time that decides grouping and flush
+    readiness; ``last_message_ts`` keeps the Telegram time for observability.
+    The acceptance time is taken at creation, after the open-buffer lookup
+    found no row to lock.
     """
     return IntakeBuffer.objects.create(
         bot_id=bot_id,
@@ -314,11 +315,15 @@ def accept_telegram_message(
     accepted Update becomes its own Job immediately: the buffer is created,
     flushed, and never kept open, so no delayed flush is scheduled.
 
-    Grouping and flush readiness use the same Telegram message clock
-    (``last_message_ts``), so the result does not depend on the transport or on
-    a getUpdates batch boundary. ``last_received_at`` stays informational.
-    Messages of different users in the same group chat never share a buffer,
-    and ``message_id`` always points at the most recently accepted message.
+    Grouping and flush readiness use the same local acceptance clock
+    (``last_received_at``), recorded after the subscriber's buffer lock. The
+    Telegram ``message.date`` is informational and never decides a boundary,
+    so a delayed event cannot close a buffer early. Because acceptance is a
+    local event, transport timing can affect grouping; the package does not
+    claim identical grouping for the same messages received at different
+    times. Messages of different users in the same group chat never share a
+    buffer, and ``message_id`` always points at the most recently accepted
+    message.
 
     The original update is stored unchanged; grouping only appends it to the
     buffer, preserving arrival order.
@@ -352,12 +357,16 @@ def accept_telegram_message(
         )
 
         if not created:
-            if message_date - buffer.last_message_ts <= debounce:
+            # Take the acceptance time after the buffer lock. A concurrent
+            # intake that waited here must not be able to move the last
+            # acceptance time backward.
+            received_at = timezone.now()
+            if not buffer.is_due(received_at):
                 buffer.updates = [*buffer.updates, update_payload]
                 buffer.message_count += 1
                 buffer.message_id = message_id
                 buffer.last_message_ts = message_date
-                buffer.last_received_at = timezone.now()
+                buffer.last_received_at = received_at
                 buffer.save(
                     update_fields=(
                         "updates",
@@ -380,14 +389,10 @@ def accept_telegram_message(
 
     from django_q.models import Schedule as QSchedule
 
-    next_run = datetime.fromtimestamp(
-        buffer.last_message_ts,
-        tz=dt_timezone.utc,
-    ) + timedelta(seconds=debounce)
-    run_at = max(next_run, timezone.now())
+    next_run = buffer.last_received_at + timedelta(seconds=debounce)
     # q2's schedule() has incomplete stubs — mypy cannot infer the lambda arg type
     transaction.on_commit(
-        lambda pk=buffer.pk, at=run_at: schedule(  # type: ignore[misc]
+        lambda pk=buffer.pk, at=next_run: schedule(  # type: ignore[misc]
             "django_telegram_q2.telegram.tasks._flush_due_buffer",
             pk,
             schedule_type=QSchedule.ONCE,

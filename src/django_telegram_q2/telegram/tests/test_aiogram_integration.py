@@ -453,6 +453,9 @@ class IngestIntegrationTests(TestCase):
         )
         self.assertEqual(buffer.message_count, 2)
 
+        IntakeBuffer.objects.filter(pk=buffer.pk).update(
+            last_received_at=datetime.now(dt_timezone.utc) - timedelta(seconds=60)
+        )
         telegram_flush_intake_buffers()
 
         job = Job.objects.get()
