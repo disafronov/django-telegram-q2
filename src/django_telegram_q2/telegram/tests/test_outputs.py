@@ -325,6 +325,87 @@ class StoreResultDatabaseTests(AttachmentTestCase):
         self.assertIsNone(self.job.raw_output)
         self.assertIsNone(self.job.processing_finished_at)
 
+    def test_store_error_persists_the_error_delivery_sequence(self):
+        outputs.store_error(self.job, "handler failed")
+
+        self.job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in self.job.raw_output],
+            ["sendMessage"],
+        )
+        self.assertEqual(self.job.raw_output[0]["text"], "handler failed")
+        self.assertNotIn("reply_to_message_id", self.job.raw_output[0])
+
+    def test_store_error_prepends_the_service_reaction_removal(self):
+        job = Job.objects.create(
+            user_id=1,
+            bot=self.bot,
+            chat_id=123,
+            message_id=456,
+            raw_input=[],
+            processing_started_at=timezone.now(),
+            ack_finished_at=timezone.now(),
+        )
+
+        outputs.store_error(job, "handler failed")
+
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["setMessageReaction", "sendMessage"],
+        )
+        cleanup = job.raw_output[0]
+        self.assertEqual(cleanup["chat_id"], 123)
+        self.assertEqual(cleanup["message_id"], 456)
+        self.assertEqual(cleanup["reaction"], [])
+        self.assertEqual(job.raw_output[1]["reply_to_message_id"], 456)
+        self.assertTrue(job.raw_output[1]["allow_sending_without_reply"])
+
+    @override_settings(TELEGRAM_ACK_REACTION="")
+    def test_store_error_without_ack_skips_the_reaction_removal(self):
+        job = Job.objects.create(
+            user_id=1,
+            bot=self.bot,
+            chat_id=123,
+            message_id=456,
+            raw_input=[],
+            processing_started_at=timezone.now(),
+            ack_finished_at=timezone.now(),
+        )
+
+        outputs.store_error(job, "handler failed")
+
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage"],
+        )
+
+    def test_materialize_error_delivery_persists_the_sequence(self):
+        job = Job.objects.create(
+            user_id=1,
+            bot=self.bot,
+            chat_id=123,
+            message_id=456,
+            raw_input=[],
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+            processing_error="legacy failure",
+            ack_finished_at=timezone.now(),
+        )
+
+        outputs.materialize_error_delivery(job)
+
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["setMessageReaction", "sendMessage"],
+        )
+        self.assertEqual(job.raw_output[1]["text"], "legacy failure")
+        self.assertEqual(job.delivery_cursor, 0)
+        self.assertEqual(job.delivery_attempt_count, 0)
+        self.assertIsNone(job.delivery_next_retry_at)
+
     def test_store_error_clears_result_and_attachment(self):
         JobAttachment.objects.create(
             job=self.job,
@@ -353,7 +434,11 @@ class StoreResultDatabaseTests(AttachmentTestCase):
         outputs.store_error(self.job, "failed with 123456:AAAAAAAAAAAAAAAAAAAA")
 
         self.job.refresh_from_db()
-        self.assertIsNone(self.job.raw_output)
+        self.assertEqual(
+            [payload["method"] for payload in self.job.raw_output],
+            ["sendMessage"],
+        )
+        self.assertNotIn("AAAAAAAAAAAAAAAAAAAA", self.job.raw_output[0]["text"])
         self.assertEqual(self.job.delivery_cursor, 0)
         self.assertEqual(self.job.delivery_attempt_count, 0)
         self.assertIsNone(self.job.delivery_next_retry_at)

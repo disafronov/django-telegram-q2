@@ -182,7 +182,7 @@ for the package models.
 | --- | --- |
 | `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
-| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads) or `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
+| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads; for a processing failure it is the service reaction removal plus the error message) + `processing_error` → delivery state. `bot_id` + `chat_id` + `user_id` identify the subscriber, `message_id` is the last accepted message, `ack_finished_at` records that the ACK attempt finished, `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
 | `JobAttachment` | Durable `BufferedInputFile` content keyed by `attach://` identifier and scoped to its `Job`; stores bytes either in a `BinaryField` or through a `FileField`/Django Storage. |
 | `IntakeBuffer` | Mutable accumulator of consecutive events before a `Job` is created; one open buffer per subscriber (`bot` + `chat_id` + `user_id`). `message_id` points at the most recently appended message, and `updates` holds the ordered JSON payload list. |
 
@@ -216,9 +216,10 @@ for queue queries.
 3. **Delivery.** `telegram_deliver` restores the stored methods and their
    `BufferedInputFile` attachments, then executes them sequentially through
    `run_bot()`. After each confirmed Telegram call it advances
-   `Job.delivery_cursor`. If the `processing_error` path is active, it removes
-   the service reaction and sends the error as a plain message instead.
-   Temporary Bot API failures
+   `Job.delivery_cursor`. A processing error uses the same persistent
+   sequence: `raw_output` holds the optional service reaction removal followed
+   by the error message, so both operations have their own cursor position and
+   retry budget. Temporary Bot API failures
    (`TelegramRetryAfter`, `TelegramNetworkError`, `TelegramServerError`) are
    retried with exponential backoff: the failed-attempt counter and the next
    retry time are stored on the Job, and a one-off Q2 `Schedule.ONCE` re-runs
@@ -548,8 +549,9 @@ the database backend or a shared external backend.
 
 ### Delivery replay and consistency limits
 
-`Job.delivery_cursor` is the index of the next operation. Delivery restores only
-the operations from the cursor onward and, within them, loads only the
+`Job.delivery_cursor` is the index of the next operation, for a successful
+result and for a processing error alike. Delivery restores only the operations
+from the cursor onward and, within them, loads only the
 attachments those operations actually reference. An attachment belonging to an
 already delivered operation is neither loaded nor required on retry. The
 remaining operations run in one `run_bot()` call over a single aiogram `Bot`
@@ -561,11 +563,12 @@ another attempt.
 ### Service reaction cleanup
 
 The service reaction must not outlive the Job when the application did not
-install its own reaction. The cleanup is a regular delivery operation, appended
-to `Job.raw_output` when the result is persisted, so it is durable,
+install its own reaction. The cleanup is a regular delivery operation, persisted
+into `Job.raw_output` when the result is stored, so it is durable,
 cursor-tracked, retried like any other operation, and subject to the same FIFO
 and terminal-failure rules. There is no separate cleanup step that could be lost
-between a finished delivery and the removal.
+between a finished delivery and the removal, and a confirmed removal is never
+repeated.
 
 The rules, applied to the source message identified by `Job.chat_id` and
 `Job.message_id`:
@@ -579,25 +582,30 @@ The rules, applied to the source message identified by `Job.chat_id` and
   reaction is appended, which removes the service reaction;
 - reactions on other messages (`chat_id` / `message_id` differ) are ordinary
   application output and never count as a replacement for the service reaction;
-- a `processing_error` Job sends the error message instead of stored
-  operations, so the reaction is removed in the same delivery attempt, before
-  the error message is sent;
+- a `processing_error` Job persists the removal as the first operation and
+  the error message as the second, so the removal is confirmed and its cursor
+  persisted before the error message is attempted;
 - with `TELEGRAM_ACK_REACTION` empty no cleanup is added: the package never
   removes a reaction it was not configured to set. A reaction left over from
   an earlier configuration change is not removed automatically.
 
-A removed source message cannot keep a reaction, so a permanent Bot API
-rejection (`TelegramBadRequest`) of a reaction removal is treated as a no-op:
-delivery is not failed because the message no longer exists.
+The package does not interpret Bot API error codes or texts. A reaction
+removal is classified by the same delivery policy as any other operation: a
+temporary error (`TelegramRetryAfter`, `TelegramNetworkError`,
+`TelegramServerError`) is retried with its own budget, and any other error —
+including `TelegramBadRequest` for a deleted message — is terminal. An
+application-returned reaction operation is never treated specially either.
 
 **Terminal failure and the reaction.** "Guaranteed cleanup" and the existing
 terminal-failure semantics are in tension: a terminal delivery error stops the
 sequence, marks the delivery stage finished, and lets later Jobs proceed. If the
 failure happens before the cleanup operation, or if the cleanup operation
-itself fails terminally, the service reaction can remain on the message. This
-release keeps the agreed architecture and does not invent a new retry class:
-the cursor is preserved, so Django Admin "retry delivery" resumes exactly at the
-cleanup operation (or at the failed application operation before it). A periodic
+itself fails terminally, the service reaction can remain on the message. For a
+failed Job the removal is the first operation, so a terminal removal error also
+pauses the error message until a retry resumes from that cursor. This release
+keeps the agreed architecture and does not invent a new retry class: the cursor
+is preserved, so Django Admin "retry delivery" resumes exactly at the cleanup
+operation (or at the failed application operation before it). A periodic
 reaction-reconciliation task is intentionally not added.
 
 ### Automatic delivery retries
@@ -606,8 +614,9 @@ Only documented temporary Bot API errors are retried: `TelegramRetryAfter`,
 `TelegramNetworkError`, and `TelegramServerError`. Every other exception —
 including serialization, method-restoration, and missing-attachment errors — is
 terminal and is never retried automatically. The exception type alone decides;
-error text is never inspected. The same policy applies to the
-`processing_error` notification message.
+error text is never inspected. The same policy applies to every operation
+of a `processing_error` sequence, including the service reaction removal and
+the error message.
 
 `TELEGRAM_DELIVERY_MAX_RETRIES` counts retries after the initial attempt, and
 `0` disables automatic retries. After the n-th failed attempt the delay is
@@ -723,7 +732,11 @@ events instead of extracted prompt text.
   `TelegramMethod` payloads; `[]` means a successful result with no
   application operations. When the service ACK reaction is enabled and the
   application does not react to the source message itself, the package appends
-  the reaction removal to this list.
+  the reaction removal to this list. A processing failure stores the optional
+  reaction removal followed by the error message here as well;
+  `processing_error` remains the explanation of the failure. Rows written
+  before this change that have `processing_error` but no `raw_output` are
+  materialized on their next delivery claim.
 - `Job.reply_target` is renamed to `Job.chat_id` and is a native
   `BigIntegerField`; `Job.reply_to_message_id` is renamed to `Job.message_id`.
   `Job.user_id` and `IntakeBuffer.user_id` are added, and `IntakeBuffer.chat_id`
