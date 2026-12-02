@@ -79,12 +79,13 @@ class JobQuerySet(models.QuerySet["Job"]):
             delivery_finished_at__isnull=True,
         )
 
-    def ready_for_processing(self) -> "JobQuerySet":
-        """Jobs waiting for processing, in per-subscriber FIFO order.
+    def processing_queue_head(self) -> "JobQuerySet":
+        """Jobs at the head of their subscriber's processing queue.
 
-        A Job is ready only when every earlier Job of the same subscriber has
-        finished processing and no other Job of that subscriber holds an
-        active processing claim.
+        A Job is at the head when it has not been processed yet, every earlier
+        Job of the same subscriber has finished processing, and no other Job of
+        that subscriber holds an active processing claim. This is the FIFO
+        shape shared by the ACK and the processing stages.
         """
         return (
             self.filter(
@@ -107,6 +108,28 @@ class JobQuerySet(models.QuerySet["Job"]):
                 )
             )
         )
+
+    def ready_for_processing(self) -> "JobQuerySet":
+        """Jobs waiting for processing, in per-subscriber FIFO order.
+
+        A Job is ready only when its ACK attempt is finished, every earlier
+        Job of the same subscriber has finished processing, and no other Job
+        of that subscriber holds an active processing claim. The ACK condition
+        is persistent: it holds for direct, poll, FIFO hand-off, stale
+        recovery, and admin replay paths alike, not only for the Q2 chain that
+        normally runs the ACK first.
+        """
+        return self.processing_queue_head().filter(ack_finished_at__isnull=False)
+
+    def awaiting_ack(self) -> "JobQuerySet":
+        """Jobs at their subscriber's processing head whose ACK never ran.
+
+        Used by the periodic processing poll to re-plan a lost ACK → processing
+        chain. Only the queue head is returned: a later Job cannot be processed
+        before the head anyway, and limiting the result keeps recovery from
+        enqueueing one duplicate chain per pending Job on every poll.
+        """
+        return self.processing_queue_head().filter(ack_finished_at__isnull=True)
 
     def ready_for_delivery(self, at: datetime | None = None) -> "JobQuerySet":
         """Jobs with processing output ready to be sent to the user.
@@ -217,7 +240,9 @@ class Job(models.Model):
     message_id = models.PositiveBigIntegerField(null=True, blank=True)
     # JSON-compatible aiogram Update payloads, in the order they were accepted.
     raw_input = models.JSONField(default=list)
-    # JSON list of serialized aiogram TelegramMethod payloads; [] is success.
+    # JSON list of serialized aiogram TelegramMethod payloads; [] is a
+    # successful result with no application operations. The service reaction
+    # removal may be appended as one more operation (see outputs.store_result).
     raw_output = models.JSONField(null=True, blank=True)
     delivery_cursor = models.PositiveIntegerField(default=0)
     # Failed delivery attempts for the operation at delivery_cursor, including
@@ -230,6 +255,11 @@ class Job(models.Model):
     processing_error = models.TextField(null=True, blank=True)
     delivery_error = models.TextField(null=True, blank=True)
 
+    # Completion of the ACK attempt, whatever its outcome: the reaction was
+    # set, Telegram returned an error, ACK is disabled, or the Job has no
+    # message to react to. Processing requires a finished ACK attempt; the
+    # attempt itself is auxiliary and never gates the business result.
+    ack_finished_at = models.DateTimeField(null=True, blank=True)
     processing_started_at = models.DateTimeField(null=True, blank=True)
     processing_finished_at = models.DateTimeField(null=True, blank=True)
     delivery_started_at = models.DateTimeField(null=True, blank=True)
@@ -251,6 +281,20 @@ class Job(models.Model):
                 fields=["created_at", "id"],
                 name="tg_job_ready_processing_idx",
                 condition=models.Q(
+                    ack_finished_at__isnull=False,
+                    processing_started_at__isnull=True,
+                    processing_finished_at__isnull=True,
+                    processing_error__isnull=True,
+                ),
+            ),
+            # The recovery poll looks for queue heads whose ACK never
+            # finished; the ready-processing index above cannot serve that
+            # query because its condition requires the opposite ACK state.
+            models.Index(
+                fields=["created_at", "id"],
+                name="tg_job_awaiting_ack_idx",
+                condition=models.Q(
+                    ack_finished_at__isnull=True,
                     processing_started_at__isnull=True,
                     processing_finished_at__isnull=True,
                     processing_error__isnull=True,

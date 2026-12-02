@@ -9,6 +9,7 @@ from __future__ import annotations
 import abc
 import logging
 from datetime import timedelta
+from functools import partial
 from typing import Any
 
 from aiogram.methods.base import TelegramMethod
@@ -19,6 +20,7 @@ from django.utils import timezone
 
 from . import outputs
 from .models import Job
+from .tasks import enqueue_ack_chain
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +97,7 @@ class Worker(abc.ABC):
     def _poll_next_job(self) -> Job | None:
         """Find the next pending Job (poll mode)."""
         self._reset_stale_jobs()
+        self._recover_ack_chains()
         # Only the Job row is locked; preloaded relations stay read-only.
         qs = Job.objects.select_for_update(skip_locked=True, of=("self",))
         if self.poll_filters:
@@ -102,6 +105,26 @@ class Worker(abc.ABC):
         if self.poll_select_related:
             qs = qs.select_related(*self.poll_select_related)
         return qs.ready_for_processing().order_by("created_at", "id").first()
+
+    def _recover_ack_chains(self) -> None:
+        """Re-plan ACK → processing for queue heads whose chain was lost.
+
+        The Q2 chain is the normal scheduling path, but a chain can be lost,
+        for example when a worker dies between executing the ACK task and
+        saving its result. The periodic processing poll re-plans the chain for
+        the processing head of every subscriber queue. Only the head is
+        selected: later Jobs cannot be processed before it anyway, and this
+        keeps recovery from enqueueing one duplicate chain per pending Job on
+        every poll.
+        """
+        queue = Job.objects.awaiting_ack()
+        if self.poll_filters:
+            queue = queue.filter(**self.poll_filters)
+        pks = list(queue.order_by("created_at", "id").values_list("pk", flat=True))
+        for job_pk in pks:
+            # partial() keeps the pk binding explicit for type checkers; the
+            # enqueue itself waits for the claim transaction to commit.
+            transaction.on_commit(partial(enqueue_ack_chain, job_pk))
 
     def _reset_stale_jobs(self) -> None:
         """Unstick Jobs that were claimed but never finished."""
