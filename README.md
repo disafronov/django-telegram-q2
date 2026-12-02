@@ -217,12 +217,15 @@ for queue queries.
    separate Jobs. Plain text within the owning Bot's
    `intake_debounce_seconds` of the previous accepted message is appended to
    the open buffer and advances its `message_id`; otherwise the buffer is
-   flushed into a `Job` first. The interval always runs on the Telegram message
-   clock (`IntakeBuffer.last_message_ts`), so webhook and polling boundaries
-   agree and a getUpdates batch boundary cannot split or merge a group. The
-   local receive time (`last_received_at`) is informational and never decides a
-   boundary. With `intake_debounce_seconds = 0` every accepted Update becomes
-   its own `Job` immediately and no delayed flush is scheduled.
+   flushed into a `Job` first. The interval is a silence window after the last
+   accepted message and runs on the local acceptance clock
+   (`IntakeBuffer.last_received_at`), recorded after the subscriber's buffer
+   lock. Telegram `message.date` is informational and never decides a boundary,
+   so delayed delivery cannot close a buffer early. Because acceptance is a
+   local event, the same messages may group differently when they reach the
+   transport at different times; the package does not claim identical grouping
+   across those timings. With `intake_debounce_seconds = 0` every accepted
+   Update becomes its own `Job` immediately and no delayed flush is scheduled.
    Commands and callback queries are never debounced, so the preceding buffer
    always becomes an earlier `Job` and the next plain message starts a new
    buffer. A buffered message is never dropped when the setting changes: the

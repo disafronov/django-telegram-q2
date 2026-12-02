@@ -1,10 +1,12 @@
 """Tests for bot webhook views."""
 
 import json
+from datetime import timedelta
 
 from aiogram.types import Update
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from ..models import Bot, IntakeBuffer, Job, TelegramUpdateReceipt
 
@@ -328,6 +330,10 @@ class WebhookViewTests(TestCase):
                     text="first",
                 )
             }
+        )
+        # The debounce boundary is the local acceptance time, not message.date.
+        IntakeBuffer.objects.update(
+            last_received_at=timezone.now() - timedelta(seconds=20)
         )
         self._post(
             {

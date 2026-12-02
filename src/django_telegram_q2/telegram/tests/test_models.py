@@ -1,5 +1,4 @@
-from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
+from datetime import timedelta
 
 from aiogram.types import Update
 from aiogram.utils.serialization import deserialize_telegram_object_to_python
@@ -271,7 +270,7 @@ class JsonInputStorageTests(TestCase):
 
 
 class IntakeBufferDebounceTests(TestCase):
-    """Readiness uses the message clock and the owning bot's own window."""
+    """Readiness uses the acceptance clock and the owning bot's own window."""
 
     def create_buffer(self, *, debounce: int, age: timedelta) -> IntakeBuffer:
         bot = Bot.objects.create(
@@ -279,39 +278,39 @@ class IntakeBufferDebounceTests(TestCase):
             telegram_api_token="token",
             intake_debounce_seconds=debounce,
         )
-        message_time = timezone.now() - age
         return IntakeBuffer.objects.create(
             bot=bot,
             chat_id=1,
             user_id=1,
             updates=[],
-            last_message_ts=int(message_time.timestamp()),
-            last_received_at=message_time,
+            # Deliberately far from the acceptance time: message.date must
+            # never decide debounce readiness.
+            last_message_ts=int((timezone.now() + timedelta(hours=1)).timestamp()),
+            last_received_at=timezone.now() - age,
         )
 
-    @staticmethod
-    def message_time(buffer: IntakeBuffer) -> datetime:
-        return datetime.fromtimestamp(buffer.last_message_ts, tz=dt_timezone.utc)
+    def test_due_at_the_exact_boundary(self):
+        buffer = self.create_buffer(debounce=10, age=timedelta(seconds=10))
 
-    def test_not_due_at_the_exact_boundary(self):
+        self.assertTrue(buffer.is_due(buffer.last_received_at + timedelta(seconds=10)))
+
+    def test_not_due_just_before_the_boundary(self):
         buffer = self.create_buffer(debounce=10, age=timedelta(seconds=10))
 
         self.assertFalse(
-            buffer.is_due(self.message_time(buffer) + timedelta(seconds=10))
-        )
-
-    def test_due_after_the_boundary(self):
-        buffer = self.create_buffer(debounce=10, age=timedelta(seconds=10))
-
-        self.assertTrue(
             buffer.is_due(
-                self.message_time(buffer) + timedelta(seconds=10, microseconds=1)
+                buffer.last_received_at
+                + timedelta(seconds=10)
+                - timedelta(microseconds=1)
             )
         )
 
     def test_zero_debounce_is_due_immediately(self):
         buffer = self.create_buffer(debounce=0, age=timedelta(seconds=1))
 
-        self.assertTrue(
-            buffer.is_due(self.message_time(buffer) + timedelta(microseconds=1))
-        )
+        self.assertTrue(buffer.is_due(buffer.last_received_at))
+
+    def test_message_timestamp_does_not_decide_readiness(self):
+        buffer = self.create_buffer(debounce=10, age=timedelta(seconds=1))
+
+        self.assertFalse(buffer.is_due(timezone.now()))
