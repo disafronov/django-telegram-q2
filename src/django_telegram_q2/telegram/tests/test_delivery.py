@@ -1,4 +1,3 @@
-import asyncio
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 from unittest.mock import patch
@@ -7,6 +6,7 @@ from aiogram.exceptions import TelegramServerError
 from aiogram.methods import SendMessage
 from aiogram.types import Update
 from aiogram.utils.serialization import deserialize_telegram_object
+from asgiref.sync import async_to_sync
 from django.test import TestCase
 from django.test.utils import override_settings
 
@@ -38,7 +38,7 @@ def fake_run_bot(bot: FakeBot):
     """Return a run_bot replacement that executes the action with *bot*."""
 
     def _run(_token, action):
-        return asyncio.run(action(bot))
+        return async_to_sync(action)(bot)
 
     return _run
 
@@ -84,6 +84,49 @@ class TelegramDeliveryTests(TestCase):
         self.assertEqual(job.delivery_cursor, 2)
         self.assertIsNotNone(job.delivery_finished_at)
         self.assertIsNone(job.delivery_error)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_delivers_remaining_sequence_in_one_run_bot_call(self, run_bot):
+        first = SendMessage(chat_id=123, text="first")
+        second = SendMessage(chat_id=123, text="second")
+        job = self._job([first, second])
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
+
+        telegram_deliver(job_pk=job.pk)
+
+        run_bot.assert_called_once()
+        self.assertEqual(fake_bot.methods, [first, second])
+
+    @patch("django_telegram_q2.telegram.tasks._persist_delivery_cursor")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_persists_cursor_before_next_operation(self, run_bot, persist_cursor):
+        events = []
+
+        class EventBot:
+            async def __call__(self, method):
+                events.append(("operation", method.text))
+
+        def record_cursor(job_pk, cursor):
+            events.append(("cursor", cursor))
+
+        persist_cursor.side_effect = record_cursor
+        first = SendMessage(chat_id=123, text="first")
+        second = SendMessage(chat_id=123, text="second")
+        job = self._job([first, second])
+        run_bot.side_effect = fake_run_bot(EventBot())
+
+        telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(
+            events,
+            [
+                ("operation", "first"),
+                ("cursor", 1),
+                ("operation", "second"),
+                ("cursor", 2),
+            ],
+        )
 
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_empty_method_list_finishes_without_api_call(self, run_bot):

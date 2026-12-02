@@ -6,6 +6,7 @@ from datetime import timedelta
 from aiogram import Bot as TelegramBot
 from aiogram.exceptions import TelegramAPIError, TelegramConflictError
 from aiogram.types import ReactionTypeEmoji
+from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -257,6 +258,19 @@ def telegram_ingest() -> None:
         )
 
 
+def _persist_delivery_cursor(job_pk: int, cursor: int) -> None:
+    """Persist confirmed delivery progress.
+
+    Called from the coroutine through ``sync_to_async(thread_sensitive=True)``,
+    which executes it in the Django thread so the synchronous ORM stays on the
+    caller's connection and async safety is never disabled.
+    """
+    Job.objects.filter(pk=job_pk).update(
+        delivery_cursor=cursor,
+        updated_at=timezone.now(),
+    )
+
+
 def telegram_deliver(job_pk: int | None = None) -> None:
     """Deliver a completed Job response to Telegram (signal or poll-driven)."""
     with transaction.atomic():
@@ -322,35 +336,42 @@ def telegram_deliver(job_pk: int | None = None) -> None:
 
             run_bot(token, _send_error)
         else:
-            methods = outputs.restore_methods(job)
             cursor = job.delivery_cursor or 0
-            logger.info(
-                "Delivery: job %d — executing %d operation(s) from cursor %d "
-                "to chat %s",
-                job.pk,
-                len(methods),
-                cursor,
-                reply_target,
-            )
-
-            if cursor < len(methods):
-                for index in range(cursor, len(methods)):
-                    method = methods[index]
-                    run_bot(token, lambda telegram_bot: telegram_bot(method))
-                    # Persist progress after each confirmed API call. A crash
-                    # between the call and this update may repeat the
-                    # operation on retry.
-                    Job.objects.filter(pk=job.pk).update(
-                        delivery_cursor=index + 1,
-                        updated_at=timezone.now(),
-                    )
-            elif cursor > len(methods):
+            total = len(job.raw_output) if isinstance(job.raw_output, list) else 0
+            if cursor > total:
                 logger.warning(
                     "Delivery: job %d cursor %d exceeds %d operation(s)",
                     job.pk,
                     cursor,
-                    len(methods),
+                    total,
                 )
+            methods = outputs.restore_methods(job, cursor)
+            logger.info(
+                "Delivery: job %d — executing %d of %d operation(s) from cursor "
+                "%d to chat %s",
+                job.pk,
+                len(methods),
+                total,
+                cursor,
+                reply_target,
+            )
+
+            if methods:
+                persist_cursor = sync_to_async(
+                    _persist_delivery_cursor,
+                    thread_sensitive=True,
+                )
+
+                async def _deliver(telegram_bot: TelegramBot) -> None:
+                    # One Bot session carries the whole remaining sequence.
+                    for offset, method in enumerate(methods):
+                        await telegram_bot(method)
+                        # Persist progress after each confirmed API call and
+                        # before the next operation. Sync ORM access runs in
+                        # the Django thread through sync_to_async.
+                        await persist_cursor(job.pk, cursor + offset + 1)
+
+                run_bot(token, _deliver)
         job.delivery_finished_at = timezone.now()
         logger.info("Delivery: job %d completed", job.pk)
     except Exception as exc:
