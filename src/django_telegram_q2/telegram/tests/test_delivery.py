@@ -552,6 +552,7 @@ class TelegramDeliveryTests(TestCase):
         self.assertEqual(job.delivery_attempt_count, 1)
 
     @override_settings(
+        TELEGRAM_DELIVERY_MAX_RETRIES=5,
         TELEGRAM_DELIVERY_RETRY_BASE_SECONDS=30,
         TELEGRAM_DELIVERY_RETRY_JITTER=0,
     )
@@ -565,9 +566,9 @@ class TelegramDeliveryTests(TestCase):
         """
         first = SendMessage(chat_id=123, text="first")
         second = SendMessage(chat_id=123, text="second")
-        # Four failed attempts: the delivery of the first operation is its last
-        # allowed attempt under the default MAX_RETRIES of 5.
-        job = self._job([first, second], delivery_attempt_count=4)
+        # Five failed attempts: the next delivery of the first operation is
+        # its last allowed attempt under MAX_RETRIES = 5.
+        job = self._job([first, second], delivery_attempt_count=5)
         run_bot.side_effect = fake_run_bot(FakeBot(fail_on=2))
 
         before = timezone.now()
