@@ -9,7 +9,9 @@ from django.contrib.auth.models import Permission
 from django.core.files.base import ContentFile
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
+from .. import outputs
 from ..admin import (
     JOB_PREVIEW_LENGTH,
     BotAdmin,
@@ -586,6 +588,42 @@ class JobAdminTests(TestCase):
         admin.retry_delivery_jobs(MagicMock(), Job.objects.filter(pk=job.pk))
 
         mock_chain.assert_not_called()
+        mock_async.assert_called_once_with(
+            "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
+        )
+
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_delivery_resumes_the_error_message_without_cleanup(self, mock_async):
+        admin = JobAdmin(Job, AdminSite())
+        admin.message_user = MagicMock()
+        job = Job.objects.create(
+            user_id=1,
+            bot=self.job.bot,
+            chat_id=2007,
+            message_id=456,
+            raw_input=[],
+            ack_finished_at=timezone.now(),
+            processing_started_at=timezone.now(),
+        )
+        outputs.store_error(job, "handler failed")
+        Job.objects.filter(pk=job.pk).update(
+            delivery_cursor=1,
+            delivery_attempt_count=2,
+            delivery_error="temporary",
+            delivery_next_retry_at=timezone.now(),
+        )
+        job.refresh_from_db()
+        raw_output = job.raw_output
+
+        admin.retry_delivery_jobs(MagicMock(), Job.objects.filter(pk=job.pk))
+
+        job.refresh_from_db()
+        self.assertEqual(job.raw_output, raw_output)
+        self.assertEqual(job.delivery_cursor, 1)
+        self.assertEqual(job.delivery_attempt_count, 0)
+        self.assertIsNone(job.delivery_next_retry_at)
+        self.assertIsNone(job.delivery_error)
+        self.assertIsNotNone(job.ack_finished_at)
         mock_async.assert_called_once_with(
             "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
         )

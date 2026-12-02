@@ -240,9 +240,11 @@ class Job(models.Model):
     message_id = models.PositiveBigIntegerField(null=True, blank=True)
     # JSON-compatible aiogram Update payloads, in the order they were accepted.
     raw_input = models.JSONField(default=list)
-    # JSON list of serialized aiogram TelegramMethod payloads; [] is a
-    # successful result with no application operations. The service reaction
-    # removal may be appended as one more operation (see outputs.store_result).
+    # JSON list of serialized aiogram TelegramMethod payloads that still have
+    # to be delivered, in order. [] means a successful result with no
+    # operations. A processing error persists the optional service reaction
+    # removal followed by the error message here as well, so delivery is one
+    # cursor-tracked sequence in both cases (see outputs.store_error).
     raw_output = models.JSONField(null=True, blank=True)
     delivery_cursor = models.PositiveIntegerField(default=0)
     # Failed delivery attempts for the operation at delivery_cursor, including
@@ -252,6 +254,9 @@ class Job(models.Model):
     # Earliest time the next delivery attempt may run; NULL means no retry is
     # scheduled. ready_for_delivery() enforces it for every selection path.
     delivery_next_retry_at = models.DateTimeField(null=True, blank=True)
+    # Sanitized processing failure. Delivery is driven by raw_output; this
+    # field remains the explanation shown in the admin and the stored result
+    # of the processing stage.
     processing_error = models.TextField(null=True, blank=True)
     delivery_error = models.TextField(null=True, blank=True)
 

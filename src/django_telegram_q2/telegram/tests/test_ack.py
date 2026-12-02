@@ -107,6 +107,14 @@ class AckTestCase(TestCase):
             job.refresh_from_db()
         return job
 
+    def failed_job(self, error: str = "handler failed", **overrides) -> Job:
+        """Create a Job whose processing failed and persist its error delivery."""
+        overrides.setdefault("processing_started_at", timezone.now())
+        job = self.job(**overrides)
+        outputs.store_error(job, error)
+        job.refresh_from_db()
+        return job
+
     def deliver(self, job: Job, bot: RecordingBot) -> None:
         with patch(
             "django_telegram_q2.telegram.tasks.run_bot",
@@ -509,6 +517,60 @@ class AckCleanupDeliveryTests(AckTestCase):
         self.assertEqual(bot.methods[0].reaction, [])
 
     def test_processing_error_clears_the_reaction_before_the_message(self):
+        job = self.failed_job()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["setMessageReaction", "sendMessage"],
+        )
+        bot = RecordingBot()
+
+        self.deliver(job, bot)
+
+        self.assertIsInstance(bot.methods[0], SetMessageReaction)
+        self.assertEqual(bot.methods[0].reaction, [])
+        self.assertIsInstance(bot.methods[1], SendMessage)
+        self.assertEqual(bot.methods[1].text, "handler failed")
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+
+    def test_poll_materializes_a_legacy_error_job(self):
+        job = self.job(
+            raw_output=None,
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+            processing_error="handler failed",
+        )
+        bot = RecordingBot()
+
+        with patch(
+            "django_telegram_q2.telegram.tasks.run_bot",
+            side_effect=fake_run_bot(bot),
+        ):
+            telegram_deliver()
+
+        self.assertEqual(len(bot.methods), 2)
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["setMessageReaction", "sendMessage"],
+        )
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    def test_processing_error_without_ack_skips_the_cleanup(self):
+        job = self.failed_job(ack=False)
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage"],
+        )
+        bot = RecordingBot()
+
+        self.deliver(job, bot)
+
+        self.assertEqual(len(bot.methods), 1)
+        self.assertIsInstance(bot.methods[0], SendMessage)
+
+    def test_legacy_error_job_materializes_its_delivery_sequence(self):
         job = self.job(
             raw_output=None,
             processing_started_at=timezone.now(),
@@ -520,24 +582,14 @@ class AckCleanupDeliveryTests(AckTestCase):
         self.deliver(job, bot)
 
         self.assertIsInstance(bot.methods[0], SetMessageReaction)
-        self.assertEqual(bot.methods[0].reaction, [])
         self.assertIsInstance(bot.methods[1], SendMessage)
-        self.assertEqual(bot.methods[1].text, "handler failed")
-
-    def test_processing_error_without_ack_skips_the_cleanup(self):
-        job = self.job(
-            ack=False,
-            raw_output=None,
-            processing_started_at=timezone.now(),
-            processing_finished_at=timezone.now(),
-            processing_error="handler failed",
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["setMessageReaction", "sendMessage"],
         )
-        bot = RecordingBot()
-
-        self.deliver(job, bot)
-
-        self.assertEqual(len(bot.methods), 1)
-        self.assertIsInstance(bot.methods[0], SendMessage)
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertIsNotNone(job.delivery_finished_at)
 
     @override_settings(TELEGRAM_ACK_REACTION="")
     def test_disabled_ack_skips_the_cleanup(self):
@@ -573,28 +625,45 @@ class AckCleanupDeliveryTests(AckTestCase):
         self.assertEqual(job.delivery_cursor, 2)
         self.assertIsNotNone(job.delivery_finished_at)
 
-    def test_deleted_message_makes_the_cleanup_a_no_op(self):
-        method = SetMessageReaction(chat_id=123, message_id=456, reaction=[])
+    def test_rejected_automatic_cleanup_is_a_terminal_failure(self):
         job = self.processed_job([SendMessage(chat_id=123, text="hi")])
         bot = RecordingBot(
             fail_on=2,
-            error=TelegramBadRequest(method, "message to react not found"),
+            error=TelegramBadRequest(
+                SetMessageReaction(chat_id=123, message_id=456),
+                "message to react not found",
+            ),
         )
 
-        self.deliver(job, bot)
+        with self.assertRaisesRegex(TelegramBadRequest, "message to react"):
+            self.deliver(job, bot)
 
         job.refresh_from_db()
-        self.assertEqual(job.delivery_cursor, 2)
+        self.assertEqual(job.delivery_cursor, 1)
+        self.assertIn("message to react not found", job.delivery_error)
         self.assertIsNotNone(job.delivery_finished_at)
-        self.assertIsNone(job.delivery_error)
+        self.assertFalse(Schedule.objects.filter(schedule_type=Schedule.ONCE).exists())
 
-    def test_deleted_message_still_receives_the_processing_error(self):
-        job = self.job(
-            raw_output=None,
-            processing_started_at=timezone.now(),
-            processing_finished_at=timezone.now(),
-            processing_error="handler failed",
+    def test_rejected_application_reaction_removal_is_a_terminal_failure(self):
+        removal = SetMessageReaction(chat_id=123, message_id=456, reaction=[])
+        job = self.processed_job([removal])
+        # The application owns the source reaction; no cleanup is appended.
+        self.assertEqual(len(job.raw_output), 1)
+        bot = RecordingBot(
+            fail_on=1,
+            error=TelegramBadRequest(removal, "message to react not found"),
         )
+
+        with self.assertRaisesRegex(TelegramBadRequest, "message to react"):
+            self.deliver(job, bot)
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 0)
+        self.assertIn("message to react not found", job.delivery_error)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    def test_rejected_cleanup_stops_before_the_error_message(self):
+        job = self.failed_job()
         bot = RecordingBot(
             fail_on=1,
             error=TelegramBadRequest(
@@ -603,12 +672,74 @@ class AckCleanupDeliveryTests(AckTestCase):
             ),
         )
 
-        self.deliver(job, bot)
+        with self.assertRaisesRegex(TelegramBadRequest, "message to react"):
+            self.deliver(job, bot)
 
-        self.assertEqual(len(bot.methods), 2)
-        self.assertIsInstance(bot.methods[1], SendMessage)
+        self.assertEqual(len(bot.methods), 1)
         job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 0)
         self.assertIsNotNone(job.delivery_finished_at)
+
+    @override_settings(
+        TELEGRAM_DELIVERY_RETRY_BASE_SECONDS=1,
+        TELEGRAM_DELIVERY_RETRY_JITTER=0,
+    )
+    def test_error_delivery_retries_each_operation_on_its_own(self):
+        job = self.failed_job()
+
+        # The reaction removal fails twice temporarily, then succeeds. Each
+        # failure uses the removal's own budget: 1s, then 2s.
+        for attempt, expected_delay in ((1, 1.0), (2, 2.0)):
+            before = timezone.now()
+            self.deliver(job, RecordingBot(fail_on=1))
+            job.refresh_from_db()
+            self.assertEqual(job.delivery_cursor, 0)
+            self.assertEqual(job.delivery_attempt_count, attempt)
+            schedule = Schedule.objects.filter(schedule_type=Schedule.ONCE).latest("id")
+            self.assertEqual(schedule.next_run, job.delivery_next_retry_at)
+            self.assertAlmostEqual(
+                (schedule.next_run - before).total_seconds(),
+                expected_delay,
+                delta=0.5,
+            )
+            Job.objects.filter(pk=job.pk).update(
+                delivery_next_retry_at=timezone.now() - timedelta(seconds=1)
+            )
+
+        # The removal succeeds, so the cursor moves past it, and the error
+        # message fails transiently in the same attempt. Its counter starts
+        # from zero and therefore gets the base delay, not the removal's
+        # already-spent budget.
+        before = timezone.now()
+        failing = RecordingBot(fail_on=2)
+        self.deliver(job, failing)
+        self.assertEqual(len(failing.methods), 2)
+        self.assertIsInstance(failing.methods[0], SetMessageReaction)
+        self.assertIsInstance(failing.methods[1], SendMessage)
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 1)
+        self.assertEqual(job.delivery_attempt_count, 1)
+        schedule = Schedule.objects.filter(schedule_type=Schedule.ONCE).latest("id")
+        self.assertAlmostEqual(
+            (schedule.next_run - before).total_seconds(),
+            1.0,
+            delta=0.5,
+        )
+
+        Job.objects.filter(pk=job.pk).update(
+            delivery_next_retry_at=timezone.now() - timedelta(seconds=1)
+        )
+
+        # The retry sends only the error message: the confirmed removal is not
+        # repeated.
+        retry = RecordingBot()
+        self.deliver(job, retry)
+        self.assertEqual(len(retry.methods), 1)
+        self.assertIsInstance(retry.methods[0], SendMessage)
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 2)
+        self.assertIsNotNone(job.delivery_finished_at)
+        self.assertIsNone(job.delivery_error)
 
 
 class AckWorkerIntegrationTests(AckTestCase):

@@ -298,7 +298,11 @@ class WorkerInputContractTests(TestCase):
 
         job.refresh_from_db()
         self.assertFalse(called)
-        self.assertIsNone(job.raw_output)
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage"],
+        )
+        self.assertIn(str(raised.exception), job.raw_output[0]["text"])
         self.assertIsNotNone(job.processing_started_at)
         self.assertIsNotNone(job.processing_finished_at)
         self.assertIsNotNone(job.processing_error)
@@ -331,7 +335,11 @@ class WorkerResultPersistenceTests(TestCase):
             _Sub().run(job_pk=job.pk)
 
         job.refresh_from_db()
-        self.assertIsNone(job.raw_output)
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage"],
+        )
+        self.assertIn("without an error", job.raw_output[0]["text"])
         self.assertIn("without an error", job.processing_error)
 
     @patch(
@@ -349,7 +357,11 @@ class WorkerResultPersistenceTests(TestCase):
 
         store_result.assert_called_once()
         job.refresh_from_db()
-        self.assertIsNone(job.raw_output)
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage"],
+        )
+        self.assertIn("store failed", job.raw_output[0]["text"])
         self.assertIn("store failed", job.processing_error)
         self.assertIsNotNone(job.processing_finished_at)
 
@@ -405,7 +417,11 @@ class WorkerResultPersistenceTests(TestCase):
         _Sub()._save_result(job, None, "handled error")
 
         job.refresh_from_db()
-        self.assertIsNone(job.raw_output)
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage"],
+        )
+        self.assertEqual(job.raw_output[0]["text"], "handled error")
         self.assertEqual(job.delivery_cursor, 0)
         self.assertEqual(job.processing_error, "handled error")
         self.assertFalse(JobAttachment.objects.filter(job=job).exists())

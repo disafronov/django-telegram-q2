@@ -6,7 +6,7 @@ import logging
 from typing import Any, get_args
 
 import aiogram.methods as methods_module
-from aiogram.methods import SetMessageReaction
+from aiogram.methods import SendMessage, SetMessageReaction
 from aiogram.methods.base import TelegramMethod
 from aiogram.types import BufferedInputFile, InputFile
 from aiogram.utils.serialization import deserialize_telegram_object
@@ -112,12 +112,24 @@ def targets_source_message(job: Job, method: TelegramMethod[Any]) -> bool:
     )
 
 
-def is_source_reaction_removal(job: Job, method: TelegramMethod[Any]) -> bool:
-    """Return whether *method* deletes the reaction of the Job's message."""
-    return (
-        isinstance(method, SetMessageReaction)
-        and targets_source_message(job, method)
-        and not method.reaction
+def _ack_cleanup_method(job: Job) -> SetMessageReaction | None:
+    """Return the operation that removes the service ACK reaction, if any.
+
+    A reaction can only exist when ACK is configured, the attempt finished, and
+    the Job has a source message. The returned operation is a normal delivery
+    operation: the delivery policy, not this helper, decides what happens when
+    Telegram rejects it.
+    """
+    if (
+        not ack_reaction_enabled()
+        or job.ack_finished_at is None
+        or job.message_id is None
+    ):
+        return None
+    return SetMessageReaction(
+        chat_id=job.chat_id,
+        message_id=job.message_id,
+        reaction=[],
     )
 
 
@@ -140,22 +152,43 @@ def _with_ack_cleanup(
     A disabled ACK never added a service reaction, so there is nothing to
     remove.
     """
-    if (
-        not ack_reaction_enabled()
-        or job.ack_finished_at is None
-        or job.message_id is None
-    ):
+    cleanup = _ack_cleanup_method(job)
+    if cleanup is None:
         return methods
     if any(targets_source_message(job, method) for method in methods):
         return methods
-    return [
-        *methods,
-        SetMessageReaction(
+    return [*methods, cleanup]
+
+
+def error_delivery_methods(
+    job: Job,
+    error: str,
+) -> list[TelegramMethod[Any]]:
+    """Return the native operations that deliver a processing error.
+
+    A failed Job has no application output, but its delivery is a normal
+    persistent operation sequence: the optional service reaction removal comes
+    first and the error message follows. Both are serialized into
+    ``raw_output``, so each one has its own cursor position and retry budget,
+    a confirmed removal is never repeated, and the error message cannot be sent
+    before the reaction is gone.
+
+    ``processing_error`` keeps the sanitized processing failure as information;
+    it is no longer the delivery trigger itself.
+    """
+    methods: list[TelegramMethod[Any]] = []
+    cleanup = _ack_cleanup_method(job)
+    if cleanup is not None:
+        methods.append(cleanup)
+    methods.append(
+        SendMessage(
             chat_id=job.chat_id,
-            message_id=job.message_id,
-            reaction=[],
-        ),
-    ]
+            text=error,
+            reply_to_message_id=job.message_id,
+            allow_sending_without_reply=job.message_id is not None,
+        )
+    )
+    return methods
 
 
 def _persist_result(job: Job, serialized: list[dict[str, Any]]) -> None:
@@ -284,19 +317,25 @@ def store_result(
 
 
 def store_error(job: Job, error: str) -> None:
-    """Clear any previous output and persist a processing error.
+    """Replace any previous output with a processing-error delivery sequence.
 
-    The error replaces the delivery target, so the delivery cursor, retry
-    budget, and previous delivery error are cleared with the old output.
+    ``processing_error`` keeps the sanitized failure as information.
+    ``raw_output`` now holds the operations that deliver it through the normal
+    persistent sequence: the optional service reaction removal followed by the
+    error message. Delivery therefore uses the same cursor, per-operation retry
+    budget, and terminal-failure rules as a successful result, and a confirmed
+    removal is never repeated.
     """
+    sanitized = sanitize_error(error)
+    serialized, _files = serialize_methods(error_delivery_methods(job, sanitized))
     with transaction.atomic():
         job.attachments.all().delete()
-        job.raw_output = None
+        job.raw_output = serialized
         job.delivery_cursor = 0
         job.delivery_attempt_count = 0
         job.delivery_next_retry_at = None
         job.delivery_error = None
-        job.processing_error = sanitize_error(error)
+        job.processing_error = sanitized
         job.processing_finished_at = timezone.now()
         job.save(
             update_fields=[
@@ -310,6 +349,32 @@ def store_error(job: Job, error: str) -> None:
                 "updated_at",
             ]
         )
+
+
+def materialize_error_delivery(job: Job) -> None:
+    """Persist the error delivery sequence of a Job that has none.
+
+    Rows written by an earlier 2.0 build (or by external code) can carry
+    ``processing_error`` with a NULL ``raw_output``. The delivery claim calls
+    this before the first operation runs, so the error message is delivered
+    through the same persistent sequence instead of being silently skipped.
+    """
+    serialized, _files = serialize_methods(
+        error_delivery_methods(job, job.processing_error or "")
+    )
+    job.raw_output = serialized
+    job.delivery_cursor = 0
+    job.delivery_attempt_count = 0
+    job.delivery_next_retry_at = None
+    job.save(
+        update_fields=[
+            "raw_output",
+            "delivery_cursor",
+            "delivery_attempt_count",
+            "delivery_next_retry_at",
+            "updated_at",
+        ]
+    )
 
 
 class _AttachmentLoader:
