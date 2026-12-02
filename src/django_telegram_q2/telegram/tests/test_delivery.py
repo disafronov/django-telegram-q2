@@ -69,8 +69,9 @@ class TelegramDeliveryTests(TestCase):
     def _job(self, methods: list | None = None, **overrides) -> Job:
         values = {
             "bot": self.bot,
-            "reply_target": "123",
-            "reply_to_message_id": 456,
+            "chat_id": 123,
+            "user_id": 1,
+            "message_id": 456,
             "raw_input": [],
             "raw_output": (
                 [method_payload(method) for method in methods]
@@ -259,8 +260,9 @@ class TelegramDeliveryTests(TestCase):
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_deliver_by_pk_skips_job_not_ready_for_delivery(self, run_bot):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[],
             processing_started_at=self.now,
         )
@@ -347,14 +349,14 @@ class TelegramDeliveryTests(TestCase):
         job = self._job(
             processing_error="Something went wrong",
             raw_output=None,
-            reply_to_message_id=None,
+            message_id=None,
         )
         error_bot = ErrorBot()
         run_bot.side_effect = fake_run_bot(error_bot)
 
         telegram_deliver(job_pk=job.pk)
 
-        self.assertEqual(error_bot.kwargs["chat_id"], "123")
+        self.assertEqual(error_bot.kwargs["chat_id"], 123)
         self.assertEqual(error_bot.kwargs["text"], "Something went wrong")
         self.assertIsNone(error_bot.kwargs["reply_to_message_id"])
         self.assertFalse(error_bot.kwargs["allow_sending_without_reply"])
@@ -676,6 +678,7 @@ class TelegramDeliveryTests(TestCase):
                     "message_id": 456,
                     "date": 1700000000,
                     "chat": {"id": 999, "type": "private"},
+                    "from": {"id": 7, "is_bot": False, "first_name": "Alice"},
                     "text": "stored",
                 },
             }
@@ -683,7 +686,7 @@ class TelegramDeliveryTests(TestCase):
 
         buffer = accept_telegram_message(self.bot, update.message, update)
 
-        self.assertEqual(buffer.reply_to_message_id, 456)
+        self.assertEqual(buffer.message_id, 456)
         self.assertEqual(
             [Update.model_validate(item) for item in buffer.updates],
             [update],

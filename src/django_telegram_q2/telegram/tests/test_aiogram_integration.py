@@ -283,6 +283,7 @@ def message_payload(
             "message_id": message_id,
             "date": date,
             "chat": {"id": chat_id, "type": "private"},
+            "from": {"id": 7, "is_bot": False, "first_name": "Alice"},
             "text": text,
         },
     }
@@ -350,8 +351,8 @@ class IngestIntegrationTests(TestCase):
 
         buffer = IntakeBuffer.objects.get()
         self.assertEqual(buffer.bot, self.bot)
-        self.assertEqual(buffer.chat_id, "123")
-        self.assertEqual(buffer.reply_to_message_id, 456)
+        self.assertEqual(buffer.chat_id, 123)
+        self.assertEqual(buffer.message_id, 456)
         self.assertEqual(buffer.last_message_ts, 1700000000)
         stored = Update.model_validate(buffer.updates[0])
         self.assertEqual(stored.update_id, 100)
@@ -443,8 +444,9 @@ class DeliveryIntegrationTests(TestCase):
     def _job(self, methods: list | None = None, **overrides) -> Job:
         values = {
             "bot": self.bot,
-            "reply_target": "123",
-            "reply_to_message_id": 456,
+            "chat_id": 123,
+            "user_id": 1,
+            "message_id": 456,
             "raw_input": [],
             "raw_output": (
                 [method_payload(method) for method in methods]
@@ -772,9 +774,10 @@ class AckIntegrationTests(TestCase):
 
     def _job(self):
         return Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
-            reply_to_message_id=456,
+            chat_id=123,
+            message_id=456,
             raw_input=[],
         )
 

@@ -34,6 +34,7 @@ def make_update(
         "message_id": message_id,
         "date": date,
         "chat": {"id": chat_id, "type": "private"},
+        "from": {"id": 7, "is_bot": False, "first_name": "Alice"},
     }
     if text is not None:
         message["text"] = text
@@ -575,9 +576,10 @@ class TelegramAckTests(TestCase):
     @patch("aiogram.Bot.set_message_reaction", autospec=True)
     def test_ack_sends_reaction(self, mock_reaction):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
-            reply_to_message_id=456,
+            chat_id=123,
+            message_id=456,
             raw_input=[],
         )
 
@@ -585,7 +587,7 @@ class TelegramAckTests(TestCase):
 
         mock_reaction.assert_awaited_once()
         kwargs = mock_reaction.await_args.kwargs
-        self.assertEqual(kwargs["chat_id"], "123")
+        self.assertEqual(kwargs["chat_id"], 123)
         self.assertEqual(kwargs["message_id"], 456)
         self.assertEqual(len(kwargs["reaction"]), 1)
         self.assertEqual(kwargs["reaction"][0].emoji, "🤔")
@@ -600,9 +602,10 @@ class TelegramAckTests(TestCase):
     @patch("aiogram.Bot.set_message_reaction", autospec=True)
     def test_ack_logs_error_on_failure(self, mock_reaction, mock_logger):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
-            reply_to_message_id=789,
+            chat_id=123,
+            message_id=789,
             raw_input=[],
         )
         mock_reaction.side_effect = TelegramAPIError(
@@ -617,9 +620,10 @@ class TelegramAckTests(TestCase):
     @override_settings(TELEGRAM_ACK_REACTION="")
     def test_ack_skipped_when_reaction_empty(self):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
-            reply_to_message_id=456,
+            chat_id=123,
+            message_id=456,
             raw_input=[],
         )
         telegram_ack(job.pk)
@@ -627,8 +631,9 @@ class TelegramAckTests(TestCase):
     @patch("aiogram.Bot.set_message_reaction", autospec=True)
     def test_ack_skipped_when_no_reply_to_message_id(self, mock_reaction):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[],
         )
         telegram_ack(job.pk)
@@ -646,9 +651,10 @@ class IntakeFlushTests(TestCase):
     def test_flush_creates_job_from_due_buffer(self):
         old = timezone.now() - timedelta(seconds=60)
         buffer = IntakeBuffer.objects.create(
+            user_id=1,
             bot=self.bot,
             chat_id="123",
-            reply_to_message_id=99,
+            message_id=99,
             updates=[update_payload(make_update(1, text="hello world"))],
             last_message_ts=1700000000,
             last_received_at=old,
@@ -662,13 +668,14 @@ class IntakeFlushTests(TestCase):
         self.assertIsNotNone(buffer.flushed_at)
         job = Job.objects.get()
         self.assertEqual(job.bot, self.bot)
-        self.assertEqual(job.reply_target, "123")
-        self.assertEqual(job.reply_to_message_id, 99)
+        self.assertEqual(job.chat_id, 123)
+        self.assertEqual(job.message_id, 99)
         self.assertEqual(message_texts(job.raw_input), ["hello world"])
 
     def test_flush_skips_fresh_buffer(self):
         now = timezone.now()
         IntakeBuffer.objects.create(
+            user_id=1,
             bot=self.bot,
             chat_id="123",
             updates=[update_payload(make_update(1, text="fresh"))],
@@ -688,6 +695,7 @@ class IntakeFlushTests(TestCase):
     def test_flush_is_idempotent_when_already_flushed(self):
         old = timezone.now() - timedelta(seconds=60)
         buffer = IntakeBuffer.objects.create(
+            user_id=1,
             bot=self.bot,
             chat_id="123",
             updates=[update_payload(make_update(1, text="done"))],
@@ -707,6 +715,7 @@ class IntakeFlushTests(TestCase):
     def test_flush_skips_when_buffer_claimed_under_lock(self):
         old = timezone.now() - timedelta(seconds=60)
         IntakeBuffer.objects.create(
+            user_id=1,
             bot=self.bot,
             chat_id="123",
             updates=[update_payload(make_update(1, text="claimed"))],
@@ -727,9 +736,10 @@ class IntakeFlushTests(TestCase):
     def test_flush_due_buffer_flushes_ripe_buffer(self):
         old = timezone.now() - timedelta(seconds=60)
         buffer = IntakeBuffer.objects.create(
+            user_id=1,
             bot=self.bot,
             chat_id="123",
-            reply_to_message_id=7,
+            message_id=7,
             updates=[update_payload(make_update(1, text="ripe"))],
             last_message_ts=1700000000,
             last_received_at=old,
@@ -746,6 +756,7 @@ class IntakeFlushTests(TestCase):
 
     def test_flush_due_buffer_skips_fresh_buffer(self):
         buffer = IntakeBuffer.objects.create(
+            user_id=1,
             bot=self.bot,
             chat_id="123",
             updates=[update_payload(make_update(1, text="fresh"))],
@@ -763,6 +774,7 @@ class IntakeFlushTests(TestCase):
 
     def test_flush_due_buffer_skips_already_flushed_buffer(self):
         buffer = IntakeBuffer.objects.create(
+            user_id=1,
             bot=self.bot,
             chat_id="123",
             updates=[update_payload(make_update(1, text="done"))],

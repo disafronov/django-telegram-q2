@@ -18,21 +18,24 @@ class JobSelectionPredicatesTests(TestCase):
         )
 
         cls.pending = Job.objects.create(
+            user_id=1,
             bot=bot,
-            reply_target="1",
+            chat_id=1,
             raw_input=[],
         )
 
         cls.in_progress = Job.objects.create(
+            user_id=1,
             bot=bot,
-            reply_target="2",
+            chat_id=2,
             raw_input=[],
             processing_started_at=now,
         )
 
         cls.completed = Job.objects.create(
+            user_id=1,
             bot=bot,
-            reply_target="3",
+            chat_id=3,
             raw_input=[],
             raw_output=[],
             processing_started_at=now,
@@ -40,8 +43,9 @@ class JobSelectionPredicatesTests(TestCase):
         )
 
         cls.failed = Job.objects.create(
+            user_id=1,
             bot=bot,
-            reply_target="4",
+            chat_id=4,
             raw_input=[],
             processing_started_at=now,
             processing_finished_at=now,
@@ -75,27 +79,31 @@ class DerivedJobStatesTests(TestCase):
         )
 
         cls.pending = Job.objects.create(
+            user_id=1,
             bot=bot,
-            reply_target="1",
+            chat_id=1,
             raw_input=[],
         )
         cls.processing = Job.objects.create(
+            user_id=1,
             bot=bot,
-            reply_target="2",
+            chat_id=2,
             raw_input=[],
             processing_started_at=now,
         )
         cls.done = Job.objects.create(
+            user_id=1,
             bot=bot,
-            reply_target="3",
+            chat_id=3,
             raw_input=[],
             processing_started_at=now,
             processing_finished_at=now,
             raw_output=[],
         )
         cls.failed = Job.objects.create(
+            user_id=1,
             bot=bot,
-            reply_target="4",
+            chat_id=4,
             raw_input=[],
             processing_started_at=now,
             processing_finished_at=now,
@@ -153,7 +161,8 @@ class DeliveryRetryReadinessTests(TestCase):
     def job(self, **overrides) -> Job:
         values = {
             "bot": self.bot,
-            "reply_target": "1",
+            "chat_id": 1,
+            "user_id": 1,
             "raw_input": [],
             "raw_output": [],
             "processing_started_at": self.now,
