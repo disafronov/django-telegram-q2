@@ -324,6 +324,8 @@ class JobAdminTests(TestCase):
                             "delivery_started_at",
                             "delivery_finished_at",
                             "delivery_cursor",
+                            "delivery_attempt_count",
+                            "delivery_next_retry_at",
                         )
                     },
                 ),
@@ -346,6 +348,8 @@ class JobAdminTests(TestCase):
                 "delivery_started_at",
                 "delivery_finished_at",
                 "delivery_cursor",
+                "delivery_attempt_count",
+                "delivery_next_retry_at",
                 "updated_at",
                 "created_at",
             ),
@@ -397,6 +401,8 @@ class JobAdminTests(TestCase):
             processing_started_at=self.job.created_at,
             processing_error="processing down",
             delivery_error="old delivery down",
+            delivery_attempt_count=3,
+            delivery_next_retry_at=self.job.created_at,
         )
 
         admin.retry_jobs(request, Job.objects.filter(pk=job.pk))
@@ -409,6 +415,8 @@ class JobAdminTests(TestCase):
         self.assertIsNone(job.delivery_error)
         self.assertIsNone(job.delivery_started_at)
         self.assertIsNone(job.delivery_finished_at)
+        self.assertEqual(job.delivery_attempt_count, 0)
+        self.assertIsNone(job.delivery_next_retry_at)
         mock_async.assert_called_once_with(settings.Q2_PROCESSING_FUNC, job.pk)
 
     @patch("django_telegram_q2.telegram.admin.async_task")
@@ -519,6 +527,8 @@ class JobAdminTests(TestCase):
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             delivery_started_at=self.job.created_at,
+            delivery_attempt_count=4,
+            delivery_next_retry_at=self.job.created_at,
             delivery_error="delivery failed",
         )
 
@@ -529,6 +539,8 @@ class JobAdminTests(TestCase):
         self.assertIsNone(job.delivery_finished_at)
         self.assertIsNone(job.delivery_error)
         self.assertIsNone(job.processing_error)
+        self.assertEqual(job.delivery_attempt_count, 0)
+        self.assertIsNone(job.delivery_next_retry_at)
         mock_async.assert_called_once_with(
             "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
         )

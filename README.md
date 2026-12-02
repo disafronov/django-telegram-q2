@@ -39,6 +39,11 @@ Telegram ──► intake (webhook or polling) ──► IntakeBuffer (debounced
 - **Resumable delivery.** `Job.delivery_cursor` records the next operation to
   execute, so retrying delivery resumes after the last confirmed Telegram call
   instead of repeating the whole sequence.
+- **Automatic retry for temporary failures.** Flood control, network, and
+  Telegram 5xx errors are retried with capped exponential backoff and positive
+  jitter; a Telegram `retry_after` is always honored. Retries are scheduled as
+  one-off Q2 tasks, so a backoff never occupies a worker. Terminal errors stop
+  immediately and keep the saved cursor.
 - **Idempotent intake.** Durable per-bot update receipts deduplicate Telegram
   retries across both webhook and polling transport paths before buffering.
 - **Webhook *and* long-polling ingest.** `telegram_setup` heals/registers the
@@ -143,6 +148,13 @@ TELEGRAM_ATTACHMENT_STORAGE_BACKEND = "database"
 
 # Django STORAGES alias used when the backend is "storage".
 TELEGRAM_ATTACHMENT_STORAGE = "default"
+
+# Optional delivery retry policy (defaults shown). MAX_RETRIES counts retries
+# after the initial attempt; 0 disables automatic retries for temporary errors.
+TELEGRAM_DELIVERY_MAX_RETRIES = 5
+TELEGRAM_DELIVERY_RETRY_BASE_SECONDS = 30
+TELEGRAM_DELIVERY_RETRY_MAX_SECONDS = 600
+TELEGRAM_DELIVERY_RETRY_JITTER = 0.2
 ```
 
 ### 4. Migrate
@@ -160,7 +172,7 @@ for the package models.
 | --- | --- |
 | `Bot` | A Telegram bot identity: encrypted `telegram_api_token`, `webhook_secret`, poll `telegram_update_offset`, webhook state. |
 | `TelegramUpdateReceipt` | Internal idempotency receipt keyed by bot and Telegram `update_id`. |
-| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads) or `processing_error` → delivery state. `delivery_cursor` tracks the next operation to execute. Carries DB-level check constraints and partial indexes for queue queries. |
+| `Job` | One pipeline execution: `raw_input` (JSON list of aiogram `Update` payloads) → `raw_output` (JSON list of aiogram `TelegramMethod` payloads) or `processing_error` → delivery state. `delivery_cursor` tracks the next operation to execute, `delivery_attempt_count` counts failed attempts for that operation, and `delivery_next_retry_at` is the earliest allowed retry. Carries DB-level check constraints and partial indexes for queue queries. |
 | `JobAttachment` | Durable `BufferedInputFile` content keyed by `attach://` identifier and scoped to its `Job`; stores bytes either in a `BinaryField` or through a `FileField`/Django Storage. |
 | `IntakeBuffer` | Mutable accumulator of consecutive chat events before a `Job` is created; one open buffer per `bot`+`chat`. Its `updates` field holds the ordered JSON payload list. |
 
@@ -188,10 +200,14 @@ for queue queries.
 3. **Delivery.** `telegram_deliver` restores the stored methods and their
    `BufferedInputFile` attachments, then executes them sequentially through
    `run_bot()`. After each confirmed Telegram call it advances
-   `Job.delivery_cursor`. If the `processing_error` path is active, it sends the
-   error as a plain message instead. Delivery failures record `delivery_error`,
-   mark the attempt finished, and re-raise; retrying resumes from the saved
-   cursor. A claimed delivery that ends without either a result or an error is
+   `Job.delivery_cursor`. If the `processing_error` path is active, it sends
+   the error as a plain message instead. Temporary Bot API failures
+   (`TelegramRetryAfter`, `TelegramNetworkError`, `TelegramServerError`) are
+   retried with exponential backoff: the failed-attempt counter and the next
+   retry time are stored on the Job, and a one-off Q2 `Schedule.ONCE` re-runs
+   `telegram_deliver` after the delay. Other failures are terminal: they record
+   `delivery_error`, clear the retry time, mark the attempt finished, and
+   re-raise. A claimed delivery that ends without either a result or an error is
    reset after `Q2_DELIVERY_STALE_JOB_SECONDS` and retried by the periodic
    delivery task. This is at-least-once delivery: an interruption between a
    successful Telegram call and the cursor update may repeat that operation.
@@ -391,8 +407,54 @@ attachments those operations actually reference. An attachment belonging to an
 already delivered operation is neither loaded nor required on retry. The
 remaining operations run in one `run_bot()` call over a single aiogram `Bot`
 session; the cursor is persisted after each confirmed Telegram call and before
-the next operation. On an error the sequence stops, the progress already made
-is kept, and the existing delivery error handling applies.
+the next operation. On a temporary error the sequence stops, the confirmed
+progress is kept, and the retry policy below decides whether to schedule
+another attempt.
+
+### Automatic delivery retries
+
+Only documented temporary Bot API errors are retried: `TelegramRetryAfter`,
+`TelegramNetworkError`, and `TelegramServerError`. Every other exception —
+including serialization, method-restoration, and missing-attachment errors — is
+terminal and is never retried automatically. The exception type alone decides;
+error text is never inspected. The same policy applies to the
+`processing_error` notification message.
+
+`TELEGRAM_DELIVERY_MAX_RETRIES` counts retries after the initial attempt, and
+`0` disables automatic retries. After the n-th failed attempt the delay is
+
+```text
+delay = min(max_seconds, base_seconds * 2 ** (n - 1))
+delay = min(max_seconds, delay + random.uniform(0, delay * jitter))
+```
+
+A Telegram `retry_after` is a lower bound on the final delay: the next attempt
+may be scheduled later than `max_seconds` but never earlier than Telegram
+requested.
+
+The counter belongs to the operation at `delivery_cursor`, not to the whole
+Job. Confirming an operation advances the cursor and clears the counter, the
+next retry time, and `delivery_error` in the same atomic update, so every
+operation gets its own retry budget. On a temporary failure the claim is
+released (`delivery_started_at` is cleared), the sanitized error and the next
+retry time are stored, and a `Schedule.ONCE` row for
+`telegram_deliver(job_pk)` is created in the same transaction. The Q2 worker is
+not blocked during the backoff, and the handled failure returns normally so the
+broker does not re-enqueue the task immediately.
+
+When the budget is exhausted, or the error is permanent, the failure becomes
+terminal: `delivery_error` and `delivery_finished_at` are set, no retry is
+scheduled, and the cursor and attempt counter stay as they are so a manual
+retry resumes from the same point and the consumed budget remains visible.
+
+Jobs with a retry time in the future are invisible to delivery: the direct
+`telegram_deliver(job_pk)` call, the periodic delivery task, and stale-claim
+recovery all use the same readiness predicate. The periodic task stays the
+backstop if a scheduled retry is lost or never runs. Django Admin "retry
+delivery" keeps the cursor and attachments and resets the counter and retry
+time; "retry job" additionally resets the cursor and deletes the previous
+result and attachments. A leftover retry schedule cannot bypass these rules
+because readiness is re-checked when the task runs.
 
 A crash between a successful Telegram call and the cursor update can repeat
 that operation; the package does not promise exactly-once delivery. A crash can
@@ -443,6 +505,10 @@ follow the normal `Job` lifecycle (including any project-specific cleanup).
 | `TELEGRAM_ACK_REACTION` | yes | — | Emoji acknowledgement; `""` disables it. |
 | `TELEGRAM_ATTACHMENT_STORAGE_BACKEND` | no | `database` | Attachment write backend: `database` or `storage`. |
 | `TELEGRAM_ATTACHMENT_STORAGE` | no | `default` | Django `STORAGES` alias used when the attachment backend is `storage`. |
+| `TELEGRAM_DELIVERY_MAX_RETRIES` | no | `5` | Retries after the initial delivery attempt; `0` disables automatic retries. |
+| `TELEGRAM_DELIVERY_RETRY_BASE_SECONDS` | no | `30` | Base delay for the exponential delivery backoff. |
+| `TELEGRAM_DELIVERY_RETRY_MAX_SECONDS` | no | `600` | Cap for the exponential delivery backoff. |
+| `TELEGRAM_DELIVERY_RETRY_JITTER` | no | `0.2` | Positive jitter fraction (`0`–`1`) added to each delay. |
 | `BASE_URL` | no | `""` | Public base URL for webhook registration (empty ⇒ polling only). |
 | `TELEGRAM_INTAKE_DEBOUNCE_SECONDS` | no | `10` | Window for grouping consecutive chat messages into one `Job`. |
 
@@ -480,7 +546,10 @@ fabricates `Update` or `TelegramMethod` objects. Migration
 `0006_jobattachment_storage_alias` adds `JobAttachment.storage_alias` and
 backfills existing external attachments with the alias currently configured in
 `TELEGRAM_ATTACHMENT_STORAGE`. Keep that alias (and any alias used before this
-release) configured while those files exist.
+release) configured while those files exist. Migration
+`0007_job_delivery_retries` adds `Job.delivery_attempt_count` and
+`Job.delivery_next_retry_at` and widens the stale-delivery index so a crashed
+retry attempt is still recovered; existing Jobs start with no retry state.
 
 Recommended upgrade order:
 
