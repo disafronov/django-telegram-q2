@@ -206,8 +206,9 @@ for queue queries.
    retried with exponential backoff: the failed-attempt counter and the next
    retry time are stored on the Job, and a one-off Q2 `Schedule.ONCE` re-runs
    `telegram_deliver` after the delay. Other failures are terminal: they record
-   `delivery_error`, clear the retry time, mark the attempt finished, and
-   re-raise. A claimed delivery that ends without either a result or an error is
+   `delivery_error`, count the failed attempt, clear the retry time, mark the
+   attempt finished, and re-raise. A claimed delivery that ends without either
+   a result or an error is
    reset after `Q2_DELIVERY_STALE_JOB_SECONDS` and retried by the periodic
    delivery task. This is at-least-once delivery: an interruption between a
    successful Telegram call and the cursor update may repeat that operation.
@@ -435,17 +436,22 @@ requested.
 The counter belongs to the operation at `delivery_cursor`, not to the whole
 Job. Confirming an operation advances the cursor and clears the counter, the
 next retry time, and `delivery_error` in the same atomic update, so every
-operation gets its own retry budget. On a temporary failure the claim is
-released (`delivery_started_at` is cleared), the sanitized error and the next
-retry time are stored, and a `Schedule.ONCE` row for
+operation gets its own retry budget. The counter is read back from the database
+when a failure is handled, because the Job instance was loaded before delivery
+started and still holds the previous operation's value. On a temporary failure
+the claim is released (`delivery_started_at` is cleared), the sanitized error
+and the next retry time are stored, and a `Schedule.ONCE` row for
 `telegram_deliver(job_pk)` is created in the same transaction. The Q2 worker is
 not blocked during the backoff, and the handled failure returns normally so the
 broker does not re-enqueue the task immediately.
 
-When the budget is exhausted, or the error is permanent, the failure becomes
-terminal: `delivery_error` and `delivery_finished_at` are set, no retry is
-scheduled, and the cursor and attempt counter stay as they are so a manual
-retry resumes from the same point and the consumed budget remains visible.
+The counter always means "failed attempts of the operation at the cursor".
+A terminal failure counts its own attempt as well: with
+`TELEGRAM_DELIVERY_MAX_RETRIES = 5` the Job ends with `6` after the budget is
+exhausted, a permanent first failure leaves `1`, and `MAX_RETRIES = 0` leaves
+`1` after a single failed delivery. Terminal failures still set
+`delivery_error` and `delivery_finished_at`, schedule no retry, and keep the
+cursor, so a manual retry resumes from the same point.
 
 Jobs with a retry time in the future are invisible to delivery: the direct
 `telegram_deliver(job_pk)` call, the periodic delivery task, and stale-claim
