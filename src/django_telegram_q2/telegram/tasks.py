@@ -4,11 +4,7 @@ import logging
 from datetime import datetime, timedelta
 
 from aiogram import Bot as TelegramBot
-from aiogram.exceptions import (
-    TelegramAPIError,
-    TelegramBadRequest,
-    TelegramConflictError,
-)
+from aiogram.exceptions import TelegramAPIError, TelegramConflictError
 from aiogram.types import ReactionTypeEmoji
 from asgiref.sync import sync_to_async
 from django.conf import settings
@@ -497,47 +493,15 @@ def _record_terminal_delivery_failure(
     )
 
 
-def _should_clear_ack_reaction(job: Job) -> bool:
-    """Return whether a service ACK reaction may still sit on the Job message.
-
-    Only a Job whose ACK attempt finished under an enabled reaction can carry
-    one; the cleanup is disabled together with the ACK itself.
-    """
-    return (
-        outputs.ack_reaction_enabled()
-        and job.ack_finished_at is not None
-        and job.message_id is not None
-    )
-
-
-async def _clear_ack_reaction(
-    telegram_bot: TelegramBot,
-    *,
-    chat_id: int,
-    message_id: int,
-) -> None:
-    """Remove the service reaction from the Job's source message.
-
-    A deleted message cannot keep a reaction, so a permanent Bot API rejection
-    is not a delivery failure. Transient failures propagate and are retried by
-    the delivery policy of the enclosing attempt.
-    """
-    try:
-        await telegram_bot.set_message_reaction(
-            chat_id=chat_id,
-            message_id=message_id,
-            reaction=[],
-        )
-    except TelegramBadRequest:
-        logger.debug(
-            "Delivery: message %s in chat %s cannot hold a reaction",
-            message_id,
-            chat_id,
-        )
-
-
 def telegram_deliver(job_pk: int | None = None) -> None:
-    """Deliver a completed Job response to Telegram (signal or poll-driven)."""
+    """Deliver a Job's persisted operations to Telegram (signal or poll-driven).
+
+    A successful result and a processing error share one cursor-tracked
+    sequence: ``raw_output`` holds the operations to execute, and every
+    operation is classified by the same retry policy. The error message is an
+    operation like any other, so a confirmed service reaction removal is never
+    repeated for it.
+    """
     # Invalid retry settings must fail before a Job is claimed, instead of
     # silently disabling retries or corrupting the claim on the failure path.
     policy = DeliveryRetryPolicy.from_settings()
@@ -587,89 +551,57 @@ def telegram_deliver(job_pk: int | None = None) -> None:
                 return
             job = next_job
 
+        if job.processing_error is not None and job.raw_output is None:
+            # Rows written before the error delivery became a persisted
+            # operation sequence have no cursor-tracked output yet. Persist it
+            # in the claim transaction so the error message is not skipped.
+            outputs.materialize_error_delivery(job)
+
         job.delivery_started_at = timezone.now()
         job.save(update_fields=["delivery_started_at", "updated_at"])
 
     try:
         token = job.bot.telegram_api_token
         chat_id = job.chat_id
-        message_id = job.message_id
-
-        if job.processing_error:
-            processing_error = job.processing_error
-            logger.info("Delivery: job %d — sending error to chat %s", job.pk, chat_id)
-            # A failed Job must not keep the service reaction either. The
-            # removal is part of this delivery attempt (before the error
-            # message), so a transient failure is retried by the normal
-            # delivery policy instead of being lost after completion.
-            reaction_message_id = (
-                message_id if _should_clear_ack_reaction(job) else None
-            )
-
-            async def _send_error(telegram_bot: TelegramBot) -> None:
-                if reaction_message_id is not None:
-                    await _clear_ack_reaction(
-                        telegram_bot,
-                        chat_id=chat_id,
-                        message_id=reaction_message_id,
-                    )
-                await telegram_bot.send_message(
-                    chat_id=chat_id,
-                    text=processing_error,
-                    reply_to_message_id=message_id,
-                    allow_sending_without_reply=message_id is not None,
-                )
-
-            run_bot(token, _send_error)
-        else:
-            cursor = job.delivery_cursor or 0
-            total = len(job.raw_output) if isinstance(job.raw_output, list) else 0
-            if cursor > total:
-                logger.warning(
-                    "Delivery: job %d cursor %d exceeds %d operation(s)",
-                    job.pk,
-                    cursor,
-                    total,
-                )
-            methods = outputs.restore_methods(job, cursor)
-            logger.info(
-                "Delivery: job %d — executing %d of %d operation(s) from cursor "
-                "%d to chat %s",
+        cursor = job.delivery_cursor or 0
+        total = len(job.raw_output) if isinstance(job.raw_output, list) else 0
+        if cursor > total:
+            logger.warning(
+                "Delivery: job %d cursor %d exceeds %d operation(s)",
                 job.pk,
-                len(methods),
-                total,
                 cursor,
-                chat_id,
+                total,
+            )
+        methods = outputs.restore_methods(job, cursor)
+        logger.info(
+            "Delivery: job %d — executing %d of %d operation(s) from cursor "
+            "%d to chat %s",
+            job.pk,
+            len(methods),
+            total,
+            cursor,
+            chat_id,
+        )
+
+        if methods:
+            persist_cursor = sync_to_async(
+                _persist_delivery_cursor,
+                thread_sensitive=True,
             )
 
-            if methods:
-                persist_cursor = sync_to_async(
-                    _persist_delivery_cursor,
-                    thread_sensitive=True,
-                )
+            async def _deliver(telegram_bot: TelegramBot) -> None:
+                # One Bot session carries the whole remaining sequence. Every
+                # operation, including a processing-error message and the
+                # service reaction removal, is subject to the same exception
+                # policy: temporary errors retry, everything else is terminal.
+                for offset, method in enumerate(methods):
+                    await telegram_bot(method)
+                    # Persist progress after each confirmed API call and
+                    # before the next operation. Sync ORM access runs in
+                    # the Django thread through sync_to_async.
+                    await persist_cursor(job.pk, cursor + offset + 1)
 
-                async def _deliver(telegram_bot: TelegramBot) -> None:
-                    # One Bot session carries the whole remaining sequence.
-                    for offset, method in enumerate(methods):
-                        try:
-                            await telegram_bot(method)
-                        except TelegramBadRequest:
-                            # A reaction can no longer be removed when the
-                            # source message was deleted; the reaction is gone
-                            # with it, so this is not a delivery failure.
-                            if not outputs.is_source_reaction_removal(job, method):
-                                raise
-                            logger.debug(
-                                "Delivery: job %d — source message has no "
-                                "reaction to remove",
-                                job.pk,
-                            )
-                        # Persist progress after each confirmed API call and
-                        # before the next operation. Sync ORM access runs in
-                        # the Django thread through sync_to_async.
-                        await persist_cursor(job.pk, cursor + offset + 1)
-
-                run_bot(token, _deliver)
+            run_bot(token, _deliver)
     except Exception as exc:
         # Read the persisted counter: a confirmed operation cleared it after the
         # Job instance was loaded, so the in-memory value may belong to a

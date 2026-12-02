@@ -17,6 +17,7 @@ from django.test.utils import override_settings
 from django.utils import timezone
 from django_q.models import Schedule
 
+from .. import outputs
 from ..models import Bot, Job, JobAttachment
 from ..tasks import telegram_deliver
 
@@ -339,43 +340,35 @@ class TelegramDeliveryTests(TestCase):
 
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_deliver_sends_processing_error_as_message(self, run_bot):
-        class ErrorBot:
-            def __init__(self):
-                self.kwargs = None
-
-            async def send_message(self, **kwargs):
-                self.kwargs = kwargs
-
-        job = self._job(
-            processing_error="Something went wrong",
-            raw_output=None,
-            message_id=None,
-        )
-        error_bot = ErrorBot()
-        run_bot.side_effect = fake_run_bot(error_bot)
+        job = self._job(message_id=None)
+        outputs.store_error(job, "Something went wrong")
+        fake_bot = FakeBot()
+        run_bot.side_effect = fake_run_bot(fake_bot)
 
         telegram_deliver(job_pk=job.pk)
 
-        self.assertEqual(error_bot.kwargs["chat_id"], 123)
-        self.assertEqual(error_bot.kwargs["text"], "Something went wrong")
-        self.assertIsNone(error_bot.kwargs["reply_to_message_id"])
-        self.assertFalse(error_bot.kwargs["allow_sending_without_reply"])
+        [method] = fake_bot.methods
+        self.assertIsInstance(method, SendMessage)
+        self.assertEqual(method.chat_id, 123)
+        self.assertEqual(method.text, "Something went wrong")
+        self.assertIsNone(method.reply_to_message_id)
+        self.assertFalse(method.allow_sending_without_reply)
         job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 1)
         self.assertIsNotNone(job.delivery_finished_at)
 
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_deliver_raises_when_send_fails(self, run_bot):
-        class ErrorBot:
-            async def send_message(self, **kwargs):
-                raise TelegramBadRequest(
+        job = self._job()
+        outputs.store_error(job, "Something went wrong")
+        run_bot.side_effect = fake_run_bot(
+            FakeBot(
+                fail_on=1,
+                error=TelegramBadRequest(
                     SendMessage(chat_id=1, text="x"), "bad request"
-                )
-
-        job = self._job(
-            processing_error="Something went wrong",
-            raw_output=None,
+                ),
+            )
         )
-        run_bot.side_effect = fake_run_bot(ErrorBot())
 
         with self.assertRaisesRegex(TelegramBadRequest, "bad request"):
             telegram_deliver(job_pk=job.pk)
@@ -383,6 +376,7 @@ class TelegramDeliveryTests(TestCase):
         job.refresh_from_db()
         self.assertIn("bad request", job.delivery_error)
         self.assertEqual(job.delivery_attempt_count, 1)
+        self.assertEqual(job.delivery_cursor, 0)
         self.assertIsNotNone(job.delivery_finished_at)
 
     # --- automatic retries for temporary failures -------------------------
@@ -614,23 +608,15 @@ class TelegramDeliveryTests(TestCase):
 
     @patch("django_telegram_q2.telegram.tasks.run_bot")
     def test_transient_error_message_delivery_is_retried(self, run_bot):
-        class ErrorBot:
-            async def send_message(self, **kwargs):
-                raise TelegramServerError(
-                    SendMessage(chat_id=1, text="x"),
-                    "api down",
-                )
-
-        job = self._job(
-            processing_error="Something went wrong",
-            raw_output=None,
-        )
-        run_bot.side_effect = fake_run_bot(ErrorBot())
+        job = self._job()
+        outputs.store_error(job, "Something went wrong")
+        run_bot.side_effect = fake_run_bot(FakeBot(fail_on=1))
 
         telegram_deliver(job_pk=job.pk)
 
         job.refresh_from_db()
         self.assertEqual(job.delivery_attempt_count, 1)
+        self.assertEqual(job.delivery_cursor, 0)
         self.assertIsNotNone(job.delivery_next_retry_at)
         self.assertIsNone(job.delivery_finished_at)
         self.assertEqual(
