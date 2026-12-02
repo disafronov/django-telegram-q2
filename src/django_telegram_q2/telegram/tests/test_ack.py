@@ -4,7 +4,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from aiogram.exceptions import TelegramBadRequest, TelegramServerError
-from aiogram.methods import SendMessage, SetMessageReaction
+from aiogram.methods import AnswerCallbackQuery, SendMessage, SetMessageReaction
 from aiogram.types import ReactionTypeEmoji
 from aiogram.utils.serialization import deserialize_telegram_object
 from asgiref.sync import async_to_sync
@@ -33,6 +33,35 @@ def method_payload(method) -> dict:
     return deserialize_telegram_object(method).data
 
 
+def callback_input() -> list[dict]:
+    """Return the stored raw_input of a Job created from a callback query."""
+    from aiogram.types import Update
+    from aiogram.utils.serialization import deserialize_telegram_object_to_python
+
+    update = Update.model_validate(
+        {
+            "update_id": 1,
+            "callback_query": {
+                "id": "callback-1",
+                "from": {"id": 1, "is_bot": False, "first_name": "Alice"},
+                "chat_instance": "chat-instance",
+                "data": "payload",
+                "message": {
+                    "chat": {"id": 123, "type": "private"},
+                    "message_id": 456,
+                    "date": 1700000000,
+                },
+            },
+        }
+    )
+    return [
+        deserialize_telegram_object_to_python(
+            update,
+            include_api_method_name=False,
+        )
+    ]
+
+
 class RecordingBot:
     """Minimal Bot replacement that records methods and can fail once."""
 
@@ -56,6 +85,9 @@ class RecordingBot:
 
     async def send_message(self, **kwargs):
         self._record(SendMessage(**kwargs))
+
+    async def answer_callback_query(self, **kwargs):
+        self._record(AnswerCallbackQuery(**kwargs))
 
 
 def fake_run_bot(bot: RecordingBot):
@@ -286,6 +318,91 @@ class AckTaskTests(AckTestCase):
         telegram_ack(10**9)
 
         mock_logger.warning.assert_called_once()
+
+
+class CallbackAckTaskTests(AckTestCase):
+    """A callback query is acknowledged without the service reaction."""
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_answers_the_callback_query_without_a_reaction(self, run_bot):
+        bot = RecordingBot()
+        run_bot.side_effect = fake_run_bot(bot)
+        job = self.job(ack=False, raw_input=callback_input())
+
+        telegram_ack(job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+        [method] = bot.methods
+        self.assertIsInstance(method, AnswerCallbackQuery)
+        self.assertEqual(method.callback_query_id, "callback-1")
+        self.assertIsNone(method.text)
+        self.assertIsNone(method.show_alert)
+
+    @override_settings(TELEGRAM_ACK_REACTION="")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_answers_the_callback_query_with_ack_disabled(self, run_bot):
+        bot = RecordingBot()
+        run_bot.side_effect = fake_run_bot(bot)
+        job = self.job(ack=False, raw_input=callback_input())
+
+        telegram_ack(job.pk)
+
+        self.assertIsInstance(bot.methods[0], AnswerCallbackQuery)
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.logger")
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_answer_failure_still_finishes_the_attempt(self, run_bot, logger):
+        run_bot.side_effect = TelegramServerError(
+            AnswerCallbackQuery(callback_query_id="callback-1"),
+            "api down",
+        )
+        job = self.job(ack=False, raw_input=callback_input())
+
+        telegram_ack(job.pk)
+
+        logger.error.assert_called_once()
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_repeated_ack_does_not_answer_twice(self, run_bot):
+        job = self.job(raw_input=callback_input())
+
+        telegram_ack(job.pk)
+
+        run_bot.assert_not_called()
+
+    @patch("django_telegram_q2.telegram.tasks.run_bot")
+    def test_ack_does_not_wait_for_earlier_jobs(self, run_bot):
+        bot = RecordingBot()
+        run_bot.side_effect = fake_run_bot(bot)
+        earlier = self.job(ack=False)
+        callback_job = self.job(ack=False, raw_input=callback_input())
+
+        telegram_ack(callback_job.pk)
+
+        callback_job.refresh_from_db()
+        earlier.refresh_from_db()
+        self.assertIsNotNone(callback_job.ack_finished_at)
+        self.assertIsNone(earlier.ack_finished_at)
+        self.assertIsInstance(bot.methods[0], AnswerCallbackQuery)
+
+    def test_error_delivery_has_no_reaction_removal(self):
+        job = self.failed_job(raw_input=callback_input())
+        bot = RecordingBot()
+
+        self.deliver(job, bot)
+
+        self.assertEqual(len(bot.methods), 1)
+        self.assertIsInstance(bot.methods[0], SendMessage)
+        job.refresh_from_db()
+        self.assertEqual(
+            [payload["method"] for payload in job.raw_output],
+            ["sendMessage"],
+        )
 
 
 class ProcessingGateTests(AckTestCase):

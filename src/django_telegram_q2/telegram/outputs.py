@@ -25,6 +25,7 @@ from .attachments import (
 )
 from .models import Job, JobAttachment
 from .storage import get_attachment_storage, get_attachment_storage_alias
+from .updates import stored_callback_query
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +117,9 @@ def _ack_cleanup_method(job: Job) -> SetMessageReaction | None:
     """Return the operation that removes the service ACK reaction, if any.
 
     A reaction can only exist when ACK is configured, the attempt finished, and
-    the Job has a source message. The returned operation is a normal delivery
+    the Job has a source message that received a reaction. A Job created from a
+    callback query got ``answerCallbackQuery`` instead, so it never has a
+    service reaction to remove. The returned operation is a normal delivery
     operation: the delivery policy, not this helper, decides what happens when
     Telegram rejects it.
     """
@@ -124,6 +127,7 @@ def _ack_cleanup_method(job: Job) -> SetMessageReaction | None:
         not ack_reaction_enabled()
         or job.ack_finished_at is None
         or job.message_id is None
+        or stored_callback_query(job.raw_input) is not None
     ):
         return None
     return SetMessageReaction(
@@ -150,7 +154,8 @@ def _with_ack_cleanup(
     reaction. Only when the application returns no reaction operation for the
     source message (including an empty operation list) is the cleanup added.
     A disabled ACK never added a service reaction, so there is nothing to
-    remove.
+    remove, and a callback query Job was acknowledged through
+    ``answerCallbackQuery`` instead of a reaction.
     """
     cleanup = _ack_cleanup_method(job)
     if cleanup is None:

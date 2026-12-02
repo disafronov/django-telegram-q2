@@ -317,6 +317,32 @@ def method_payload(method) -> dict:
     return deserialize_telegram_object(method).data
 
 
+def callback_payload(
+    update_id: int,
+    *,
+    callback_id: str = "callback-1",
+    data: str = "open",
+    chat_id: int = 123,
+    message_id: int = 456,
+    user_id: int = 7,
+) -> dict:
+    """Build a Telegram ``Update`` JSON payload with a callback query."""
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": callback_id,
+            "from": {"id": user_id, "is_bot": False, "first_name": "Alice"},
+            "chat_instance": "chat-instance",
+            "data": data,
+            "message": {
+                "message_id": message_id,
+                "date": 1700000000,
+                "chat": {"id": chat_id, "type": "private"},
+            },
+        },
+    }
+
+
 class RunBotIntegrationTests(SimpleTestCase):
     """Verify the sync bridge against a real Bot and a fake transport."""
 
@@ -992,3 +1018,140 @@ class MultiBotIntegrationTests(TestCase):
         second.refresh_from_db()
         self.assertEqual(first.telegram_update_offset, 101)
         self.assertEqual(second.telegram_update_offset, 201)
+
+
+class CommandAckIntegrationTests(TestCase):
+    """Verify the service reaction for a command message."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(
+            name="command-ack-bot",
+            telegram_api_token=_TOKEN,
+            telegram_usernames=["integration_bot"],
+        )
+
+    def test_sets_the_reaction_for_a_command(self):
+        transport = FakeTelegramTransport()
+        command = "/start@integration_bot"
+        payload = message_payload(100, text=f"{command} now")
+        payload["message"]["entities"] = [
+            {"type": "bot_command", "offset": 0, "length": len(command)}
+        ]
+        job = Job.objects.create(
+            user_id=7,
+            bot=self.bot,
+            chat_id=123,
+            message_id=456,
+            raw_input=[payload],
+        )
+
+        with transport.patch():
+            telegram_ack(job.pk)
+
+        request = transport.requests[0]
+        self.assertEqual(request.method, "setMessageReaction")
+        self.assertEqual(
+            json.loads(request.field("reaction")),
+            [{"type": "emoji", "emoji": "🤔"}],
+        )
+
+
+class CallbackQueryIntegrationTests(TestCase):
+    """Verify callback query acknowledgement and delivery over the transport."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(
+            name="callback-bot",
+            telegram_api_token=_TOKEN,
+            telegram_usernames=["integration_bot"],
+        )
+
+    def _job(self, **overrides) -> Job:
+        payload = callback_payload(100)
+        values = {
+            "bot": self.bot,
+            "chat_id": payload["callback_query"]["message"]["chat"]["id"],
+            "user_id": payload["callback_query"]["from"]["id"],
+            "message_id": payload["callback_query"]["message"]["message_id"],
+            "raw_input": [payload],
+        }
+        values.update(overrides)
+        return Job.objects.create(**values)
+
+    def test_answers_the_callback_query_without_a_reaction(self):
+        transport = FakeTelegramTransport()
+        job = self._job()
+
+        with transport.patch():
+            telegram_ack(job.pk)
+
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            ["answerCallbackQuery"],
+        )
+        request = transport.requests[0]
+        self.assertEqual(request.field("callback_query_id"), "callback-1")
+        self.assertNotIn("text", request.fields)
+        self.assertNotIn("show_alert", request.fields)
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+        self.assertTrue(transport.sessions[0].closed)
+
+    @override_settings(TELEGRAM_ACK_REACTION="")
+    def test_answers_the_callback_query_with_ack_disabled(self):
+        transport = FakeTelegramTransport()
+        job = self._job()
+
+        with transport.patch():
+            telegram_ack(job.pk)
+
+        self.assertEqual(transport.requests[0].method, "answerCallbackQuery")
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.logger")
+    def test_a_failed_answer_does_not_block_processing(self, logger):
+        transport = FakeTelegramTransport()
+        transport.fail("answerCallbackQuery", 400, "query is too old")
+        job = self._job()
+
+        with transport.patch():
+            telegram_ack(job.pk)
+
+        logger.error.assert_called_once()
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_finished_at)
+
+    def test_delivers_an_edited_keyboard_for_a_callback_query(self):
+        transport = FakeTelegramTransport()
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Done", callback_data="done")]]
+        )
+        job = self._job()
+        job.processing_started_at = timezone.now()
+        job.save(update_fields=["processing_started_at", "updated_at"])
+        outputs.store_result(
+            job,
+            [
+                EditMessageReplyMarkup(
+                    chat_id=str(job.chat_id),
+                    message_id=job.message_id,
+                    reply_markup=keyboard,
+                )
+            ],
+        )
+
+        with transport.patch():
+            telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            ["editMessageReplyMarkup"],
+        )
+        job.refresh_from_db()
+        self.assertEqual(len(job.raw_output), 1)
+        self.assertNotIn("reaction", job.raw_output[0])
+        self.assertIsNotNone(job.delivery_finished_at)
