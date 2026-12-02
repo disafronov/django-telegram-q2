@@ -108,8 +108,9 @@ class JobAdmin(admin.ModelAdmin):
     list_display = (
         "id",
         "bot",
-        "reply_target",
-        "reply_to_message_id",
+        "chat_id",
+        "user_id",
+        "message_id",
         "delivery_cursor",
         "raw_input_preview",
         "raw_output_preview",
@@ -137,8 +138,9 @@ class JobAdmin(admin.ModelAdmin):
                 "fields": (
                     "id",
                     "bot",
-                    "reply_target",
-                    "reply_to_message_id",
+                    "chat_id",
+                    "user_id",
+                    "message_id",
                     "raw_input",
                     "raw_output",
                     "processing_error",
@@ -165,8 +167,9 @@ class JobAdmin(admin.ModelAdmin):
     readonly_fields = (
         "id",
         "bot",
-        "reply_target",
-        "reply_to_message_id",
+        "chat_id",
+        "user_id",
+        "message_id",
         "raw_input",
         "raw_output",
         "processing_error",
@@ -208,6 +211,15 @@ class JobAdmin(admin.ModelAdmin):
         request: HttpRequest,
         queryset: QuerySet[Job],
     ) -> None:
+        """Reopen selected Jobs for processing without bypassing FIFO.
+
+        Q2 tasks are enqueued for every selected pk, but the readiness
+        predicate admits only the earliest reopened Job of each subscriber;
+        the rest are picked up by the advancement hand-off or the periodic
+        task. Reopening a historical Job whose later Jobs already finished
+        does not reorder those Jobs: they stay finished, and only later
+        unfinished Jobs wait for it.
+        """
         pks = list(queryset.values_list("pk", flat=True))
         with transaction.atomic():
             JobAttachment.objects.filter(job_id__in=pks).delete()
@@ -238,6 +250,12 @@ class JobAdmin(admin.ModelAdmin):
         request: HttpRequest,
         queryset: QuerySet[Job],
     ) -> None:
+        """Reopen selected Jobs for delivery without bypassing FIFO.
+
+        The cursor, attachments, and subscriber identifiers are preserved.
+        The enqueued tasks still pass through ``ready_for_delivery()``, so a
+        Job whose earlier sibling is unfinished waits for its turn.
+        """
         pks = list(queryset.values_list("pk", flat=True))
         count = Job.objects.filter(pk__in=pks).update(
             delivery_started_at=None,

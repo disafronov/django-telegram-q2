@@ -12,6 +12,7 @@ from django_q.tasks import async_task
 
 from .attachments import get_attachment_storage_for
 from .models import Job, JobAttachment
+from .tasks import enqueue_next_processing
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,8 @@ def job_on_completion(
     ):
         job_pk = instance.pk
         logger.debug(
-            "Signal: job %d processing completed — scheduling telegram_deliver",
+            "Signal: job %d processing completed — scheduling delivery and "
+            "the next processing Job",
             job_pk,
         )
         transaction.on_commit(
@@ -51,6 +53,10 @@ def job_on_completion(
                 "django_telegram_q2.telegram.tasks.telegram_deliver", job_pk
             )
         )
+        # Processing of a subscriber is one FIFO sequence. The next Job may
+        # run as soon as this one finishes, even while its delivery is still
+        # in progress.
+        transaction.on_commit(lambda: enqueue_next_processing(job_pk))
 
 
 @receiver(post_delete, sender=JobAttachment)

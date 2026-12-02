@@ -5,7 +5,7 @@ from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.db import models
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from ..common.fields import EncryptedCharField
@@ -15,6 +15,45 @@ from .storage import get_attachment_storage, get_attachment_storage_alias
 def generate_webhook_secret() -> str:
     """Generate a 32-char hex string for X-Telegram-Bot-Api-Secret-Token."""
     return secrets.token_hex(16)
+
+
+def _earlier_job_exists(stage_incomplete: Q) -> Exists:
+    """Return an ``Exists`` subquery for an earlier Job of the same subscriber.
+
+    "Earlier" follows the ordering every pipeline list uses: ``created_at``
+    first and ``id`` as the tie-breaker for Jobs created in the same instant.
+    ``stage_incomplete`` selects Jobs whose relevant stage has not finished.
+    """
+    earlier = (
+        Job.objects.filter(
+            bot_id=OuterRef("bot_id"),
+            chat_id=OuterRef("chat_id"),
+            user_id=OuterRef("user_id"),
+        )
+        .filter(stage_incomplete)
+        .filter(
+            Q(created_at__lt=OuterRef("created_at"))
+            | Q(created_at=OuterRef("created_at"), id__lt=OuterRef("id"))
+        )
+    )
+    return Exists(earlier)
+
+
+def _active_stage_claim(started_field: str, finished_field: str) -> Exists:
+    """Return an ``Exists`` subquery for any other Job claimed for a stage.
+
+    Normally the FIFO check already prevents two Jobs of one subscriber from
+    running the same stage. The extra check also covers admin retries that
+    reopen a historical Job while a later Job of the same subscriber is
+    already claimed, so a stage is never executed twice in parallel.
+    """
+    claims = Job.objects.filter(
+        bot_id=OuterRef("bot_id"),
+        chat_id=OuterRef("chat_id"),
+        user_id=OuterRef("user_id"),
+        **{f"{started_field}__isnull": False, f"{finished_field}__isnull": True},
+    ).exclude(pk=OuterRef("pk"))
+    return Exists(claims)
 
 
 class JobQuerySet(models.QuerySet["Job"]):
@@ -41,19 +80,46 @@ class JobQuerySet(models.QuerySet["Job"]):
         )
 
     def ready_for_processing(self) -> "JobQuerySet":
-        """Jobs waiting for processing (never started, no processing error)."""
-        return self.filter(
-            processing_started_at__isnull=True,
-            processing_finished_at__isnull=True,
-            processing_error__isnull=True,
+        """Jobs waiting for processing, in per-subscriber FIFO order.
+
+        A Job is ready only when every earlier Job of the same subscriber has
+        finished processing and no other Job of that subscriber holds an
+        active processing claim.
+        """
+        return (
+            self.filter(
+                processing_started_at__isnull=True,
+                processing_finished_at__isnull=True,
+                processing_error__isnull=True,
+            )
+            .filter(
+                ~_earlier_job_exists(
+                    Q(
+                        processing_finished_at__isnull=True,
+                        processing_error__isnull=True,
+                    )
+                )
+            )
+            .filter(
+                ~_active_stage_claim(
+                    "processing_started_at",
+                    "processing_finished_at",
+                )
+            )
         )
 
     def ready_for_delivery(self, at: datetime | None = None) -> "JobQuerySet":
         """Jobs with processing output ready to be sent to the user.
 
-        A Job whose next delivery attempt is scheduled in the future is not
-        ready, so scheduled retries, poll-driven delivery, and stale recovery
-        all observe the same availability rule.
+        A Job is ready only when every earlier Job of the same subscriber has
+        finished delivery and no other Job of that subscriber holds an active
+        delivery claim. A Job whose next delivery attempt is scheduled in the
+        future is not ready, so scheduled retries, poll-driven delivery, and
+        stale recovery all observe the same availability rule.
+
+        A terminal delivery failure marks the delivery stage finished and
+        therefore does not block later Jobs. A temporary failure keeps the
+        stage unfinished and does block them.
         """
         now = at or timezone.now()
         return (
@@ -63,10 +129,17 @@ class JobQuerySet(models.QuerySet["Job"]):
                 delivery_finished_at__isnull=True,
             )
             .filter(
-                models.Q(delivery_next_retry_at__isnull=True)
-                | models.Q(delivery_next_retry_at__lte=now)
+                Q(delivery_next_retry_at__isnull=True)
+                | Q(delivery_next_retry_at__lte=now)
             )
             .exclude(raw_output__isnull=True, processing_error__isnull=True)
+            .filter(~_earlier_job_exists(Q(delivery_finished_at__isnull=True)))
+            .filter(
+                ~_active_stage_claim(
+                    "delivery_started_at",
+                    "delivery_finished_at",
+                )
+            )
         )
 
 
@@ -128,11 +201,20 @@ class TelegramUpdateReceipt(models.Model):
 
 
 class Job(models.Model):
-    """A single pipeline execution artifact — from Telegram message to response."""
+    """A single pipeline execution artifact — from Telegram message to response.
+
+    ``(bot_id, chat_id, user_id)`` identifies the subscriber whose Jobs share
+    the two FIFO sequences: processing and delivery. ``chat_id`` keeps the
+    native Telegram value, which is negative for groups and channels.
+    """
 
     bot = models.ForeignKey(Bot, on_delete=models.PROTECT)
-    reply_target = models.TextField()
-    reply_to_message_id = models.PositiveBigIntegerField(null=True, blank=True)
+    # Native Telegram chat identifier (negative for groups and channels).
+    chat_id = models.BigIntegerField()
+    # Native Telegram sender identifier; part of the subscriber key.
+    user_id = models.PositiveBigIntegerField()
+    # Last accepted message in the chat; the reply target for the response.
+    message_id = models.PositiveBigIntegerField(null=True, blank=True)
     # JSON-compatible aiogram Update payloads, in the order they were accepted.
     raw_input = models.JSONField(default=list)
     # JSON list of serialized aiogram TelegramMethod payloads; [] is success.
@@ -192,7 +274,7 @@ class Job(models.Model):
                 ),
             ),
             models.Index(
-                fields=["processing_finished_at", "id"],
+                fields=["created_at", "id"],
                 name="tg_job_ready_delivery_idx",
                 condition=models.Q(
                     processing_finished_at__isnull=False,
@@ -203,6 +285,22 @@ class Job(models.Model):
                     models.Q(raw_output__isnull=False)
                     | models.Q(processing_error__isnull=False)
                 ),
+            ),
+            # Per-subscriber FIFO checks look for earlier unfinished Jobs of
+            # (bot, chat, user) ordered by (created_at, id). The partial
+            # condition keeps only rows that can still block a later Job.
+            models.Index(
+                fields=["bot", "chat_id", "user_id", "created_at", "id"],
+                name="tg_job_fifo_processing_idx",
+                condition=models.Q(
+                    processing_finished_at__isnull=True,
+                    processing_error__isnull=True,
+                ),
+            ),
+            models.Index(
+                fields=["bot", "chat_id", "user_id", "created_at", "id"],
+                name="tg_job_fifo_delivery_idx",
+                condition=models.Q(delivery_finished_at__isnull=True),
             ),
         ]
         constraints = [
@@ -334,11 +432,19 @@ class JobAttachment(models.Model):
 
 
 class IntakeBuffer(models.Model):
-    """Mutable accumulator for consecutive Telegram messages before Job creation."""
+    """Mutable accumulator for consecutive Telegram messages before Job creation.
+
+    Buffers are scoped to one subscriber — ``(bot_id, chat_id, user_id)`` — so
+    messages from different users of the same group chat never share a Job.
+    """
 
     bot = models.ForeignKey(Bot, on_delete=models.CASCADE)
-    chat_id = models.CharField(max_length=255)
-    reply_to_message_id = models.PositiveBigIntegerField(null=True, blank=True)
+    # Native Telegram chat identifier (negative for groups and channels).
+    chat_id = models.BigIntegerField()
+    # Native Telegram sender identifier; part of the subscriber key.
+    user_id = models.PositiveBigIntegerField()
+    # Message identifier of the most recently appended update.
+    message_id = models.PositiveBigIntegerField(null=True, blank=True)
     # JSON-compatible aiogram Update payloads, in arrival order.
     updates = models.JSONField(default=list)
     message_count = models.PositiveIntegerField(default=1)
@@ -355,9 +461,9 @@ class IntakeBuffer(models.Model):
         db_table = "telegram_intakebuffer"
         constraints = [
             models.UniqueConstraint(
-                fields=["bot", "chat_id"],
+                fields=["bot", "chat_id", "user_id"],
                 condition=Q(flushed_at__isnull=True),
-                name="tg_uniq_open_intake_buffer_per_bot_chat",
+                name="tg_uniq_open_intake_buffer_per_subscriber",
             ),
         ]
 

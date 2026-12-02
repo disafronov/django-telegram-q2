@@ -65,8 +65,9 @@ class AttachmentTestCase(TestCase):
             telegram_api_token="123456:ABC-DEF1234abcdef",
         )
         self.job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[],
             processing_started_at=timezone.now(),
         )
@@ -897,8 +898,9 @@ class StorageAliasTests(AttachmentTestCase):
             first_attachment = self._store_document(b"first", "first.txt")
 
         other_job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="456",
+            chat_id=456,
             raw_input=[],
             processing_started_at=timezone.now(),
         )

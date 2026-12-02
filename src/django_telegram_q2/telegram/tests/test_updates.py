@@ -19,6 +19,7 @@ def make_update(
         "message_id": message_id,
         "date": date,
         "chat": {"id": chat_id, "type": "private"},
+        "from": {"id": 7, "is_bot": False, "first_name": "Alice"},
     }
     if text is not None:
         message["text"] = text

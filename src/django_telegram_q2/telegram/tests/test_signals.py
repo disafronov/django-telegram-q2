@@ -21,8 +21,9 @@ class SignalOrchestrationTests(TestCase):
     @patch("django_telegram_q2.telegram.signals.async_task")
     def test_created_schedules_worker(self, mock_async_task, mock_on_commit):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[],
         )
         self.assertEqual(mock_async_task.call_count, 2)
@@ -40,8 +41,9 @@ class SignalOrchestrationTests(TestCase):
         self, mock_async_task, mock_on_commit
     ):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[],
         )
         mock_async_task.reset_mock()
@@ -68,13 +70,14 @@ class SignalOrchestrationTests(TestCase):
     @patch("django_telegram_q2.telegram.signals.async_task")
     def test_other_update_does_not_schedule(self, mock_async_task, mock_on_commit):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
+            chat_id=123,
             raw_input=[],
         )
         mock_async_task.reset_mock()
 
-        job.reply_target = "456"
-        job.save(update_fields=["reply_target"])
+        job.chat_id = "456"
+        job.save(update_fields=["chat_id"])
 
         mock_async_task.assert_not_called()
