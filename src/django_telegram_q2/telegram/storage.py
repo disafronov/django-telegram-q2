@@ -1,7 +1,10 @@
 """Django Storage proxy for JobAttachment files.
 
-The storage alias is resolved on every access so that ``TELEGRAM_ATTACHMENT_STORAGE``
-and ``override_settings()`` take effect without rebuilding the model field.
+New attachments are written through the alias configured by
+``TELEGRAM_ATTACHMENT_STORAGE``. Existing attachments persist the alias they
+were written with on ``JobAttachment.storage_alias`` and must be read and
+deleted through that saved alias, so later setting changes cannot make old
+files unreachable.
 """
 
 from __future__ import annotations
@@ -14,12 +17,26 @@ from django.conf import settings
 from django.core.files.storage import Storage, storages
 
 
+def get_attachment_storage_alias() -> str:
+    """Return the storage alias currently configured for new attachments."""
+    return getattr(settings, "TELEGRAM_ATTACHMENT_STORAGE", "default")
+
+
 class ConfiguredStorage(Storage):
-    """Proxy that delegates to the storage backend configured by alias."""
+    """Proxy that delegates to a Django Storage alias.
+
+    Without an explicit *alias* the proxy resolves the current
+    ``TELEGRAM_ATTACHMENT_STORAGE`` setting on every access, which keeps model
+    fields and test overrides dynamic. Passing an alias pins the proxy to that
+    backend, which is required to read or delete an existing attachment.
+    """
+
+    def __init__(self, alias: str | None = None) -> None:
+        self._alias = alias
 
     @property
     def _backend(self) -> Storage:
-        alias = getattr(settings, "TELEGRAM_ATTACHMENT_STORAGE", "default")
+        alias = self._alias or get_attachment_storage_alias()
         return storages[alias]
 
     def open(self, name: str, mode: str = "rb") -> Any:
@@ -64,6 +81,6 @@ class ConfiguredStorage(Storage):
         return self._backend.generate_filename(filename)
 
 
-def get_attachment_storage() -> Storage:
-    """Return the attachment storage proxy used by ``JobAttachment.file``."""
-    return ConfiguredStorage()
+def get_attachment_storage(alias: str | None = None) -> Storage:
+    """Return a proxy for *alias*, or for the configured write alias."""
+    return ConfiguredStorage(alias)

@@ -1,13 +1,14 @@
 import os
 import secrets
 from datetime import datetime
+from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q
 
 from ..common.fields import EncryptedCharField
-from .storage import get_attachment_storage
+from .storage import get_attachment_storage, get_attachment_storage_alias
 
 
 def generate_webhook_secret() -> str:
@@ -250,6 +251,9 @@ class JobAttachment(models.Model):
         blank=True,
         default="",
     )
+    # Alias from settings.STORAGES used to write an external file. Reading and
+    # deleting the file must use this saved alias, not the current setting.
+    storage_alias = models.CharField(max_length=255, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -264,8 +268,16 @@ class JobAttachment(models.Model):
             ),
             models.CheckConstraint(
                 condition=(
-                    (models.Q(content__isnull=False) & models.Q(file=""))
-                    | (models.Q(content__isnull=True) & ~models.Q(file=""))
+                    (
+                        models.Q(content__isnull=False)
+                        & models.Q(file="")
+                        & models.Q(storage_alias="")
+                    )
+                    | (
+                        models.Q(content__isnull=True)
+                        & ~models.Q(file="")
+                        & ~models.Q(storage_alias="")
+                    )
                 ),
                 name="tg_attachment_exactly_one_storage",
             ),
@@ -274,11 +286,27 @@ class JobAttachment(models.Model):
     def __str__(self) -> str:
         return f"Attachment {self.attach_id} for job #{self.job_id}"
 
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        """Record the write alias before an external file is first saved."""
+        if self.file and not self.storage_alias:
+            self.storage_alias = get_attachment_storage_alias()
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None:
+                kwargs["update_fields"] = [*update_fields, "storage_alias"]
+        super().save(*args, **kwargs)
+
     def clean(self) -> None:
-        """Require exactly one of the database or storage payload fields."""
+        """Require exactly one payload and a saved alias for external files."""
         super().clean()
-        if (self.content is not None) == bool(self.file):
-            raise ValidationError("Exactly one of content or file must be populated.")
+        if self.content is not None:
+            if self.file or self.storage_alias:
+                raise ValidationError(
+                    "Database attachments must not have a file or storage alias."
+                )
+        elif not self.file or not self.storage_alias:
+            raise ValidationError(
+                "Storage attachments require both a file and a storage alias."
+            )
 
 
 class IntakeBuffer(models.Model):
