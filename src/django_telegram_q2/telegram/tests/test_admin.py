@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 from django import forms
 from django.conf import settings
+from django.contrib import messages
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
@@ -404,6 +405,7 @@ class JobAdminTests(TestCase):
             chat_id=2001,
             raw_input=[],
             processing_started_at=self.job.created_at,
+            processing_finished_at=self.job.created_at,
             processing_error="processing down",
             delivery_error="old delivery down",
             delivery_attempt_count=3,
@@ -503,6 +505,7 @@ class JobAdminTests(TestCase):
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             delivery_started_at=self.job.created_at,
+            delivery_finished_at=self.job.created_at,
             delivery_error="delivery down",
         )
         attachment = JobAttachment.objects.create(
@@ -536,6 +539,7 @@ class JobAdminTests(TestCase):
             processing_started_at=self.job.created_at,
             processing_finished_at=self.job.created_at,
             delivery_started_at=self.job.created_at,
+            delivery_finished_at=self.job.created_at,
             delivery_attempt_count=4,
             delivery_next_retry_at=self.job.created_at,
             delivery_error="delivery failed",
@@ -553,6 +557,204 @@ class JobAdminTests(TestCase):
         mock_async.assert_called_once_with(
             "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
         )
+
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_jobs_skips_active_processing(self, mock_async):
+        admin = JobAdmin(Job, AdminSite())
+        request = MagicMock()
+        admin.message_user = MagicMock()
+        job = Job.objects.create(
+            user_id=1,
+            bot=self.job.bot,
+            chat_id=2010,
+            raw_input=[],
+            processing_started_at=self.job.created_at,
+        )
+        attachment = JobAttachment.objects.create(
+            job=job,
+            attach_id="keep",
+            filename="keep.txt",
+            content=b"keep",
+            file="",
+        )
+
+        admin.retry_jobs(request, Job.objects.filter(pk=job.pk))
+
+        job.refresh_from_db()
+        self.assertEqual(job.processing_started_at, self.job.created_at)
+        self.assertTrue(JobAttachment.objects.filter(pk=attachment.pk).exists())
+        mock_async.assert_not_called()
+        message = admin.message_user.call_args.args[1]
+        self.assertIn("Reopened 0", message)
+        self.assertIn("skipped 1", message)
+        self.assertEqual(admin.message_user.call_args.kwargs["level"], messages.WARNING)
+
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_jobs_skips_active_delivery(self, mock_async):
+        admin = JobAdmin(Job, AdminSite())
+        request = MagicMock()
+        admin.message_user = MagicMock()
+        job = Job.objects.create(
+            user_id=1,
+            bot=self.job.bot,
+            chat_id=2011,
+            raw_input=[],
+            raw_output=[],
+            processing_started_at=self.job.created_at,
+            processing_finished_at=self.job.created_at,
+            delivery_started_at=self.job.created_at,
+        )
+        attachment = JobAttachment.objects.create(
+            job=job,
+            attach_id="keep",
+            filename="keep.txt",
+            content=b"keep",
+            file="",
+        )
+
+        admin.retry_jobs(request, Job.objects.filter(pk=job.pk))
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_started_at, self.job.created_at)
+        self.assertTrue(JobAttachment.objects.filter(pk=attachment.pk).exists())
+        mock_async.assert_not_called()
+        self.assertIn("skipped 1", admin.message_user.call_args.args[1])
+
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_delivery_jobs_skips_active_delivery(self, mock_async):
+        admin = JobAdmin(Job, AdminSite())
+        request = MagicMock()
+        admin.message_user = MagicMock()
+        job = Job.objects.create(
+            user_id=1,
+            bot=self.job.bot,
+            chat_id=2012,
+            raw_input=[],
+            raw_output=[],
+            delivery_cursor=1,
+            processing_started_at=self.job.created_at,
+            processing_finished_at=self.job.created_at,
+            delivery_started_at=self.job.created_at,
+        )
+        attachment = JobAttachment.objects.create(
+            job=job,
+            attach_id="keep",
+            filename="keep.txt",
+            content=b"keep",
+            file="",
+        )
+
+        admin.retry_delivery_jobs(request, Job.objects.filter(pk=job.pk))
+
+        job.refresh_from_db()
+        self.assertEqual(job.delivery_cursor, 1)
+        self.assertEqual(job.delivery_started_at, self.job.created_at)
+        self.assertTrue(JobAttachment.objects.filter(pk=attachment.pk).exists())
+        mock_async.assert_not_called()
+        message = admin.message_user.call_args.args[1]
+        self.assertIn("Reopened 0", message)
+        self.assertIn("skipped 1", message)
+        self.assertEqual(admin.message_user.call_args.kwargs["level"], messages.WARNING)
+
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_jobs_reports_reopened_and_skipped(self, mock_async):
+        admin = JobAdmin(Job, AdminSite())
+        request = MagicMock()
+        admin.message_user = MagicMock()
+        inactive = Job.objects.create(
+            user_id=1,
+            bot=self.job.bot,
+            chat_id=2013,
+            raw_input=[],
+            raw_output=[],
+            processing_started_at=self.job.created_at,
+            processing_finished_at=self.job.created_at,
+        )
+        active = Job.objects.create(
+            user_id=1,
+            bot=self.job.bot,
+            chat_id=2014,
+            raw_input=[],
+            processing_started_at=self.job.created_at,
+        )
+        inactive_attachment = JobAttachment.objects.create(
+            job=inactive,
+            attach_id="old",
+            filename="old.txt",
+            content=b"old",
+            file="",
+        )
+        active_attachment = JobAttachment.objects.create(
+            job=active,
+            attach_id="keep",
+            filename="keep.txt",
+            content=b"keep",
+            file="",
+        )
+
+        admin.retry_jobs(
+            request,
+            Job.objects.filter(pk__in=[inactive.pk, active.pk]),
+        )
+
+        inactive.refresh_from_db()
+        active.refresh_from_db()
+        self.assertIsNone(inactive.raw_output)
+        self.assertFalse(
+            JobAttachment.objects.filter(pk=inactive_attachment.pk).exists()
+        )
+        self.assertIsNotNone(active.processing_started_at)
+        self.assertTrue(JobAttachment.objects.filter(pk=active_attachment.pk).exists())
+        mock_async.assert_called_once_with(settings.Q2_PROCESSING_FUNC, inactive.pk)
+        message = admin.message_user.call_args.args[1]
+        self.assertIn("Reopened 1", message)
+        self.assertIn("skipped 1", message)
+        self.assertEqual(admin.message_user.call_args.kwargs["level"], messages.SUCCESS)
+
+    @patch(
+        "django_telegram_q2.telegram.admin._lock_subscriber_jobs",
+        return_value={},
+    )
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_jobs_skips_job_missing_from_lock(self, mock_async, mock_lock):
+        admin = JobAdmin(Job, AdminSite())
+        request = MagicMock()
+        admin.message_user = MagicMock()
+
+        admin.retry_jobs(request, Job.objects.filter(pk=self.job.pk))
+
+        mock_async.assert_not_called()
+        self.assertIn("skipped 1", admin.message_user.call_args.args[1])
+
+    @patch(
+        "django_telegram_q2.telegram.admin._lock_subscriber_jobs",
+        return_value={},
+    )
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_delivery_skips_job_missing_from_lock(
+        self,
+        mock_async,
+        mock_lock,
+    ):
+        admin = JobAdmin(Job, AdminSite())
+        request = MagicMock()
+        admin.message_user = MagicMock()
+
+        admin.retry_delivery_jobs(request, Job.objects.filter(pk=self.job.pk))
+
+        mock_async.assert_not_called()
+        self.assertIn("skipped 1", admin.message_user.call_args.args[1])
+
+    @patch("django_telegram_q2.telegram.admin.async_task")
+    def test_retry_actions_with_empty_selection(self, mock_async):
+        admin = JobAdmin(Job, AdminSite())
+        admin.message_user = MagicMock()
+
+        admin.retry_jobs(MagicMock(), Job.objects.none())
+        admin.retry_delivery_jobs(MagicMock(), Job.objects.none())
+
+        mock_async.assert_not_called()
+        self.assertIn("Reopened 0", admin.message_user.call_args.args[1])
 
     def test_job_str(self):
         self.assertIn(str(self.job.pk), str(self.job))

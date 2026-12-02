@@ -7,12 +7,14 @@ level, so these tests are skipped there. Run them with ``DATABASE_HOST`` set.
 import threading
 import time
 from unittest import skipUnless
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from django.contrib.admin.sites import AdminSite
 from django.db import connection, transaction
 from django.test import TransactionTestCase
 from django.utils import timezone
 
+from ..admin import JobAdmin
 from ..intake import _flush_intake, _lock_subscriber_tail
 from ..models import Bot, IntakeBuffer, Job
 from ..tasks import telegram_deliver
@@ -336,3 +338,78 @@ class ConcurrentClaimPathTests(TransactionTestCase):
         self.assertEqual(errors, [])
         first.refresh_from_db()
         self.assertIsNotNone(first.delivery_finished_at)
+
+
+@skipUnless(connection.vendor == "postgresql", "row locks require PostgreSQL")
+class ConcurrentAdminReopenTests(TransactionTestCase):
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="reopen-bot",
+            telegram_api_token="telegram-token",
+        )
+
+    def job(self, **overrides) -> Job:
+        values = {
+            "bot": self.bot,
+            "chat_id": 1,
+            "user_id": 1,
+            "message_id": 1,
+            "raw_input": [],
+        }
+        values.update(overrides)
+        return Job.objects.create(**values)
+
+    def test_admin_retry_waits_for_a_concurrent_later_claim(self):
+        historical = self.job(
+            processing_started_at=timezone.now(),
+            processing_finished_at=timezone.now(),
+            processing_error="failed",
+        )
+        later = self.job()
+        claimed = threading.Event()
+        release = threading.Event()
+        admin_done = threading.Event()
+        errors: list[BaseException] = []
+
+        def run_admin() -> None:
+            try:
+                admin = JobAdmin(Job, AdminSite())
+                admin.message_user = MagicMock()
+                admin.retry_jobs(
+                    MagicMock(),
+                    Job.objects.filter(pk=historical.pk),
+                )
+                admin_done.set()
+            finally:
+                connection.close()
+
+        def holder() -> None:
+            try:
+                BlockingClaimWorker(claimed, release, block=True).run(job_pk=later.pk)
+            except BaseException as exc:  # pragma: no cover - diagnostics
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        holder_thread = threading.Thread(target=holder)
+        holder_thread.start()
+        self.assertTrue(claimed.wait(10))
+
+        admin_thread = threading.Thread(target=run_admin)
+        admin_thread.start()
+        # The admin reset must wait for the open claim transaction instead of
+        # rewriting the historical Job under it.
+        time.sleep(0.3)
+        historical.refresh_from_db()
+        self.assertIsNotNone(historical.processing_started_at)
+        self.assertFalse(admin_done.is_set())
+
+        release.set()
+        holder_thread.join(10)
+        admin_thread.join(10)
+        self.assertEqual(errors, [])
+
+        historical.refresh_from_db()
+        later.refresh_from_db()
+        self.assertIsNone(historical.processing_started_at)
+        self.assertIsNotNone(later.processing_started_at)
