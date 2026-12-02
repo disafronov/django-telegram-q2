@@ -10,6 +10,7 @@ from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 from django_q.tasks import async_task
 
+from .attachments import get_attachment_storage_for
 from .models import Job, JobAttachment
 
 logger = logging.getLogger(__name__)
@@ -62,7 +63,7 @@ def attachment_on_delete(
     if not instance.file:
         return
 
-    storage = instance.file.storage
+    storage = get_attachment_storage_for(instance)
     name = instance.file.name
     if name is None:
         return
