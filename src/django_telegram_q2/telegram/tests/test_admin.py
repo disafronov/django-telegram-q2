@@ -4,7 +4,10 @@ from unittest.mock import MagicMock, Mock, patch
 from django import forms
 from django.conf import settings
 from django.contrib.admin.sites import AdminSite
+from django.contrib.auth import get_user_model
+from django.core.files.base import ContentFile
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
 
 from ..admin import (
     JOB_PREVIEW_LENGTH,
@@ -246,13 +249,13 @@ class JobAdminTests(TestCase):
             raw_input=[],
         )
 
-    def test_job_admin_is_read_only(self):
+    def test_job_admin_is_read_only_except_for_delete(self):
         admin = JobAdmin(Job, AdminSite())
         request = MagicMock()
 
         self.assertFalse(admin.has_add_permission(request))
         self.assertFalse(admin.has_change_permission(request, self.job))
-        self.assertFalse(admin.has_delete_permission(request, self.job))
+        self.assertTrue(admin.has_delete_permission(request, self.job))
 
     def test_job_admin_exposes_retry_actions(self):
         admin = JobAdmin(Job, AdminSite())
@@ -539,3 +542,66 @@ class JobAdminTests(TestCase):
         self.assertIn(str(buffer.pk), str(buffer))
         self.assertIn(str(100500), str(buffer))
         self.assertIn(self.job.bot.name, str(buffer))
+
+
+class JobAdminDeletionTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.bot = Bot.objects.create(
+            name="admin-delete-bot",
+            telegram_api_token="telegram-token",
+        )
+        cls.user = get_user_model().objects.create_superuser(
+            username="admin",
+            email="admin@example.com",
+            password="password",
+        )
+
+    def setUp(self):
+        self.client.force_login(self.user)
+
+    def _job(self) -> Job:
+        return Job.objects.create(
+            bot=self.bot,
+            reply_target="123",
+            raw_input=[],
+        )
+
+    def _delete_url(self, job: Job) -> str:
+        return reverse("admin:telegram_job_delete", args=[job.pk])
+
+    def test_admin_delete_job_removes_database_attachments(self):
+        job = self._job()
+        attachment = JobAttachment.objects.create(
+            job=job,
+            attach_id="db",
+            filename="db.txt",
+            content=b"database",
+            file="",
+        )
+
+        response = self.client.post(self._delete_url(job), {"post": "yes"})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Job.objects.filter(pk=job.pk).exists())
+        self.assertFalse(JobAttachment.objects.filter(pk=attachment.pk).exists())
+
+    @override_settings(TELEGRAM_ATTACHMENT_STORAGE_BACKEND="storage")
+    def test_admin_delete_job_removes_storage_files_after_commit(self):
+        job = self._job()
+        attachment = JobAttachment(
+            job=job,
+            attach_id="storage",
+            filename="storage.txt",
+            content=None,
+        )
+        attachment.file.save("storage.txt", ContentFile(b"storage"), save=True)
+        name = attachment.file.name
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self._delete_url(job), {"post": "yes"})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Job.objects.filter(pk=job.pk).exists())
+        self.assertFalse(JobAttachment.objects.filter(pk=attachment.pk).exists())
+        self.assertFalse(get_attachment_storage().exists(name))

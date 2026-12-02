@@ -263,4 +263,4 @@ class JobAdmin(admin.ModelAdmin):
         _request: HttpRequest,
         obj: Job | None = None,
     ) -> bool:
-        return False
+        return True
