@@ -290,7 +290,8 @@ objects.
 
 Recommended upgrade order:
 
-1. Stop `qcluster` (or disable the Q2 schedules) so no new rows are written.
+1. Stop all running application instances, including Django web processes and
+   `qcluster`, to prevent new database writes during the upgrade.
 2. Back up the database.
 3. Export or archive any `telegram_job` / `telegram_intakebuffer` rows you need
    to retain, then delete those rows. `telegram_bot` and
