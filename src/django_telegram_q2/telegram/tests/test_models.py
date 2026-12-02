@@ -214,6 +214,59 @@ class JobOutputInvariantTests(TestCase):
             self.create_job(delivery_started_at=self.now)
 
 
+class JobAckCleanupInvariantTests(TestCase):
+    """The cleanup stage is recorded after processing and before delivery."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="cleanup-invariant-bot",
+            telegram_api_token="telegram-token",
+        )
+        self.now = timezone.now()
+
+    def create_job(self, **overrides):
+        values = {
+            "user_id": 1,
+            "bot": self.bot,
+            "chat_id": 1,
+            "raw_input": [],
+            "processing_started_at": self.now,
+        }
+        values.update(overrides)
+        return Job.objects.create(**values)
+
+    def test_cleanup_requires_finished_processing(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self.create_job(ack_cleanup_finished_at=self.now)
+
+    def test_cleanup_is_valid_with_finished_processing(self):
+        job = self.create_job(
+            raw_output=[],
+            processing_finished_at=self.now,
+            ack_cleanup_finished_at=self.now,
+        )
+
+        self.assertIsNotNone(job.ack_cleanup_finished_at)
+
+    def test_delivery_claim_requires_finished_cleanup(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self.create_job(
+                raw_output=[],
+                processing_finished_at=self.now,
+                delivery_started_at=self.now,
+            )
+
+    def test_delivery_claim_with_finished_cleanup_is_valid(self):
+        job = self.create_job(
+            raw_output=[],
+            processing_finished_at=self.now,
+            ack_cleanup_finished_at=self.now,
+            delivery_started_at=self.now,
+        )
+
+        self.assertIsNotNone(job.delivery_started_at)
+
+
 class JsonInputStorageTests(TestCase):
     def setUp(self):
         self.bot = Bot.objects.create(

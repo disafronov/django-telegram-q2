@@ -2,6 +2,7 @@
 
 import logging
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 from aiogram import Bot as TelegramBot
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 DELIVERY_TASK_FUNC = "django_telegram_q2.telegram.tasks.telegram_deliver"
 ACK_TASK_FUNC = "django_telegram_q2.telegram.tasks.telegram_ack"
+ACK_CLEANUP_TASK_FUNC = "django_telegram_q2.telegram.tasks.telegram_ack_cleanup"
 
 # Update types both transports must deliver. Commands are ordinary messages
 # with a ``bot_command`` entity, so there is no separate update type for them.
@@ -54,6 +56,43 @@ def enqueue_ack_chain(job_pk: int) -> None:
     )
 
 
+def enqueue_cleanup_chain(job_pk: int) -> None:
+    """Queue the ACK cleanup attempt and delivery as one ordered Q2 chain.
+
+    django-q2 enqueues the next chain element after the previous task result
+    is saved, so delivery is queued only after the cleanup attempt returned.
+    The chain is a scheduling aid, not the guarantee: the persisted
+    ``ack_cleanup_finished_at`` in ``ready_for_delivery()``, and the matching
+    database constraint, decide whether delivery may run. A lost or duplicated
+    chain therefore never lets delivery bypass the cleanup or repeat it.
+    """
+    async_chain(
+        [
+            (ACK_CLEANUP_TASK_FUNC, (job_pk,), {}),
+            (DELIVERY_TASK_FUNC, (job_pk,), {}),
+        ]
+    )
+
+
+def enqueue_delivery(job_pk: int) -> None:
+    """Queue delivery, prepending the cleanup attempt when it never finished.
+
+    Callers that finish processing do not know whether a cleanup attempt has
+    already run; checking here keeps every completion and recovery path on the
+    same ``ACK cleanup -> Delivery`` sequence. A Job that vanished resolves to
+    the chain: both tasks then find nothing to do.
+    """
+    cleanup_finished_at = (
+        Job.objects.filter(pk=job_pk)
+        .values_list("ack_cleanup_finished_at", flat=True)
+        .first()
+    )
+    if cleanup_finished_at is None:
+        enqueue_cleanup_chain(job_pk)
+        return
+    async_task(DELIVERY_TASK_FUNC, job_pk)
+
+
 def enqueue_processing(job_pk: int) -> None:
     """Enqueue processing, prepending the ACK attempt when it never finished.
 
@@ -79,7 +118,9 @@ def _enqueue_next_stage(job_pk: int, *, delivery: bool) -> None:
     simply finds no eligible Job. The periodic tasks remain the backstop when
     this immediate hand-off cannot run. Processing hand-off is ACK-aware: an
     outstanding ACK is scheduled together with the Job instead of being
-    skipped by ``ready_for_processing()``.
+    skipped by ``ready_for_processing()``. Delivery hand-off is cleanup-aware:
+    when the delivery head is still waiting for its ACK cleanup, the outstanding
+    cleanup -> delivery chain is planned instead of waiting for the poll.
     """
     job = Job.objects.filter(pk=job_pk).only("bot_id", "chat_id", "user_id").first()
     if job is None:
@@ -98,6 +139,18 @@ def _enqueue_next_stage(job_pk: int, *, delivery: bool) -> None:
         )
         if next_pk is not None:
             async_task(DELIVERY_TASK_FUNC, next_pk)
+            return
+        # The delivery head may be waiting for a cleanup whose chain was
+        # lost. Plan it here so the hand-off does not depend on the periodic
+        # poll; the cleanup task then hands the Job to delivery.
+        cleanup_pk = (
+            queue.awaiting_ack_cleanup()
+            .order_by("created_at", "id")
+            .values_list("pk", flat=True)
+            .first()
+        )
+        if cleanup_pk is not None:
+            enqueue_cleanup_chain(cleanup_pk)
         return
     next_pk = (
         queue.processing_queue_head()
@@ -395,7 +448,12 @@ def telegram_ack(job_id: int) -> None:
                     exc,
                     exc_info=settings.DEBUG,
                 )
-        elif reaction and message_id is not None and job.delivery_finished_at is None:
+        elif (
+            reaction
+            and message_id is not None
+            and job.ack_cleanup_finished_at is None
+            and job.delivery_finished_at is None
+        ):
             try:
                 run_bot(
                     job.bot.telegram_api_token,
@@ -425,6 +483,106 @@ def telegram_ack(job_id: int) -> None:
         Job.objects.filter(pk=job.pk).update(
             ack_finished_at=finished_at,
             ack_reaction=service_reaction,
+            updated_at=finished_at,
+        )
+
+
+def telegram_ack_cleanup(job_id: int) -> None:
+    """Finish the ACK cleanup attempt of a Job and remove its service reaction.
+
+    The attempt is the second auxiliary stage of the Job lifecycle. It runs
+    after processing and before delivery, removes the service reaction that
+    ``telegram_ack`` actually set, and always records
+    ``ack_cleanup_finished_at``: when the removal was sent, when Telegram
+    rejected it, when ACK set no reaction, when the Job has no message, and
+    when a duplicate or late task found the cleanup already finished.
+
+    The removal is planned from ``Job.ack_reaction``, the snapshot of what the
+    ACK attempt set, so changing or clearing ``Bot.ack_reaction`` after the
+    acknowledgement cannot remove a reaction the package never set or leave one
+    behind. A callback query was acknowledged with ``answerCallbackQuery`` and
+    gets no reaction cleanup.
+
+    Concurrency and replay are handled by locking the Job row without waiting.
+    A duplicate or late task finds the row already claimed or already cleaned
+    and does not touch the message, so an application reaction set during
+    delivery is never removed. A failure of the Telegram call is logged and
+    still finishes the attempt: it must not block the business result or its
+    error message.
+    """
+    with transaction.atomic():
+        job = (
+            Job.objects.select_for_update(skip_locked=True, of=("self",))
+            .select_related("bot")
+            .filter(pk=job_id)
+            .first()
+        )
+        if job is None:
+            # Either the Job is gone or a concurrent execution already holds
+            # its row; both mean this attempt must not touch the message.
+            logger.warning(
+                "telegram_ack_cleanup: job %d is missing or claimed by another "
+                "execution",
+                job_id,
+            )
+            return
+        if job.ack_cleanup_finished_at is not None:
+            # Idempotent replay: the reaction was already handled, and a late
+            # task must not delete a reaction the application set later.
+            logger.debug(
+                "telegram_ack_cleanup: job %d already cleaned up",
+                job_id,
+            )
+            return
+        if job.processing_finished_at is None:
+            # The stage runs only after processing. Leave the attempt
+            # unfinished; delivery recovery re-plans the chain later.
+            logger.debug(
+                "telegram_ack_cleanup: job %d is not processed yet",
+                job_id,
+            )
+            return
+        if not job.bot.credentials_confirmed:
+            # The attempt stays unfinished, exactly like the ACK attempt: the
+            # removal would use a token that may belong to another Telegram
+            # bot. The delivery poll re-plans the chain after confirmation.
+            logger.warning(
+                "telegram_ack_cleanup: job %d skipped, bot %d has unconfirmed "
+                "credentials",
+                job_id,
+                job.bot_id,
+            )
+            return
+
+        reaction = job.ack_reaction
+        message_id = job.message_id
+        if (
+            reaction
+            and message_id is not None
+            and stored_callback_query(job.raw_input) is None
+        ):
+            try:
+                run_bot(
+                    job.bot.telegram_api_token,
+                    lambda telegram_bot: telegram_bot.set_message_reaction(
+                        chat_id=job.chat_id,
+                        message_id=message_id,
+                        reaction=[],
+                    ),
+                )
+            except Exception as exc:
+                logger.error(
+                    "telegram_ack_cleanup: job %d failed: %s",
+                    job_id,
+                    exc,
+                    exc_info=settings.DEBUG,
+                )
+
+        # Stamp the completion, not the start: the attempt includes the Bot
+        # API call above. The outcome never changes the timestamp.
+        finished_at = timezone.now()
+        Job.objects.filter(pk=job.pk).update(
+            ack_cleanup_finished_at=finished_at,
             updated_at=finished_at,
         )
 
@@ -723,14 +881,34 @@ def _record_terminal_delivery_failure(
     )
 
 
+def _recover_ack_cleanup_chains() -> None:
+    """Re-plan ``ACK cleanup -> Delivery`` for lost cleanup chains.
+
+    Called by the periodic delivery poll. The Q2 chain is the normal scheduling
+    path; this is the backstop when a worker dies after processing and before
+    the cleanup result is saved. Only the delivery head of each subscriber is
+    selected, so the poll does not enqueue one duplicate chain per pending Job
+    on every cycle.
+    """
+    pks = list(
+        Job.objects.awaiting_ack_cleanup()
+        .order_by("created_at", "id")
+        .values_list("pk", flat=True)
+    )
+    for job_pk in pks:
+        # partial() keeps the pk binding explicit for type checkers; the
+        # enqueue itself waits for the claim transaction to commit.
+        transaction.on_commit(partial(enqueue_cleanup_chain, job_pk))
+
+
 def telegram_deliver(job_pk: int | None = None) -> None:
     """Deliver a Job's persisted operations to Telegram (signal or poll-driven).
 
     A successful result and a processing error share one cursor-tracked
-    sequence: ``raw_output`` holds the operations to execute, and every
-    operation is classified by the same retry policy. The error message is an
-    operation like any other, so a confirmed service reaction removal is never
-    repeated for it.
+    sequence: ``raw_output`` holds only the operations to execute, and every
+    operation is classified by the same retry policy. The service reaction was
+    already removed by ``telegram_ack_cleanup``, and ``ready_for_delivery()``
+    enforces that cleanup finished before this task may claim the Job.
     """
     # Invalid retry settings must fail before a Job is claimed, instead of
     # silently disabling retries or corrupting the claim on the failure path.
@@ -767,6 +945,7 @@ def telegram_deliver(job_pk: int | None = None) -> None:
                 )
                 return
         else:
+            _recover_ack_cleanup_chains()
             stale_seconds = settings.Q2_DELIVERY_STALE_JOB_SECONDS
             stale_cutoff = timezone.now() - timedelta(seconds=stale_seconds)
             Job.objects.select_for_update(
@@ -829,9 +1008,9 @@ def telegram_deliver(job_pk: int | None = None) -> None:
 
             async def _deliver(telegram_bot: TelegramBot) -> None:
                 # One Bot session carries the whole remaining sequence. Every
-                # operation, including a processing-error message and the
-                # service reaction removal, is subject to the same exception
-                # policy: temporary errors retry, everything else is terminal.
+                # operation, including a processing-error message, is subject
+                # to the same exception policy: temporary errors retry,
+                # everything else is terminal.
                 for offset, method in enumerate(methods):
                     await telegram_bot(method)
                     # Persist progress after each confirmed API call and

@@ -366,7 +366,7 @@ class StoreResultDatabaseTests(AttachmentTestCase):
         self.assertEqual(self.job.raw_output[0]["text"], "handler failed")
         self.assertNotIn("reply_to_message_id", self.job.raw_output[0])
 
-    def test_store_error_prepends_the_service_reaction_removal(self):
+    def test_store_error_stores_only_the_error_message(self):
         job = Job.objects.create(
             user_id=1,
             bot=self.bot,
@@ -381,16 +381,15 @@ class StoreResultDatabaseTests(AttachmentTestCase):
         outputs.store_error(job, "handler failed")
 
         job.refresh_from_db()
+        # The service reaction is a separate cleanup stage; it is never mixed
+        # into the application result or the error delivery sequence.
         self.assertEqual(
             [payload["method"] for payload in job.raw_output],
-            ["setMessageReaction", "sendMessage"],
+            ["sendMessage"],
         )
-        cleanup = job.raw_output[0]
-        self.assertEqual(cleanup["chat_id"], 123)
-        self.assertEqual(cleanup["message_id"], 456)
-        self.assertEqual(cleanup["reaction"], [])
-        self.assertEqual(job.raw_output[1]["reply_to_message_id"], 456)
-        self.assertTrue(job.raw_output[1]["allow_sending_without_reply"])
+        self.assertEqual(job.raw_output[0]["text"], "handler failed")
+        self.assertEqual(job.raw_output[0]["reply_to_message_id"], 456)
+        self.assertTrue(job.raw_output[0]["allow_sending_without_reply"])
 
     def test_store_error_without_ack_skips_the_reaction_removal(self):
         job = Job.objects.create(

@@ -47,6 +47,7 @@ from ..models import Bot, IntakeBuffer, Job
 from ..sdk import run_bot
 from ..tasks import (
     telegram_ack,
+    telegram_ack_cleanup,
     telegram_deliver,
     telegram_flush_intake_buffers,
     telegram_ingest,
@@ -547,6 +548,7 @@ class DeliveryIntegrationTests(TestCase):
                 if methods is not None
                 else []
             ),
+            "ack_cleanup_finished_at": self.now,
             "processing_started_at": self.now,
             "processing_finished_at": self.now,
         }
@@ -906,6 +908,81 @@ class AckIntegrationTests(TestCase):
         logger.error.assert_called_once()
         self.assertTrue(transport.sessions[0].closed)
 
+    def test_cleanup_removes_the_reaction_before_delivery(self):
+        transport = FakeTelegramTransport()
+        job = self._job()
+        app_reaction = SetMessageReaction(
+            chat_id=job.chat_id,
+            message_id=job.message_id,
+            reaction=[ReactionTypeEmoji(emoji="\U0001f44d")],
+        )
+        with transport.patch():
+            telegram_ack(job.pk)
+            job.processing_started_at = timezone.now()
+            job.save(update_fields=["processing_started_at", "updated_at"])
+            outputs.store_result(
+                job,
+                [SendMessage(chat_id=job.chat_id, text="done"), app_reaction],
+            )
+            telegram_ack_cleanup(job.pk)
+            telegram_deliver(job_pk=job.pk)
+
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            [
+                "setMessageReaction",
+                "setMessageReaction",
+                "sendMessage",
+                "setMessageReaction",
+            ],
+        )
+        self.assertEqual(
+            json.loads(transport.requests[0].field("reaction")),
+            [{"type": "emoji", "emoji": "\U0001f914"}],
+        )
+        self.assertEqual(
+            json.loads(transport.requests[1].field("reaction")),
+            [],
+        )
+        self.assertEqual(
+            json.loads(transport.requests[3].field("reaction")),
+            [{"type": "emoji", "emoji": "\U0001f44d"}],
+        )
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_cleanup_finished_at)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    @patch("django_telegram_q2.telegram.tasks.logger")
+    def test_failed_cleanup_does_not_block_the_error_message(self, logger):
+        transport = FakeTelegramTransport()
+        job = self._job()
+        Job.objects.filter(pk=job.pk).update(
+            ack_finished_at=timezone.now(),
+            ack_reaction="\U0001f914",
+            processing_started_at=timezone.now(),
+        )
+        job.refresh_from_db()
+        outputs.store_error(job, "handler failed")
+        transport.fail("setMessageReaction", 400, "message to react not found")
+
+        with transport.patch():
+            telegram_ack_cleanup(job.pk)
+            telegram_deliver(job_pk=job.pk)
+
+        logger.error.assert_called_once()
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            ["setMessageReaction", "sendMessage"],
+        )
+        self.assertEqual(
+            transport.requests[1].field("text"),
+            "handler failed",
+        )
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_cleanup_finished_at)
+        self.assertIsNotNone(job.delivery_finished_at)
+        self.assertIsNone(job.delivery_error)
+
 
 class WebhookIntegrationTests(TestCase):
     """Verify webhook registration and polling fallback over the transport."""
@@ -1156,6 +1233,7 @@ class CallbackQueryIntegrationTests(TestCase):
                 )
             ],
         )
+        Job.objects.filter(pk=job.pk).update(ack_cleanup_finished_at=timezone.now())
 
         with transport.patch():
             telegram_deliver(job_pk=job.pk)

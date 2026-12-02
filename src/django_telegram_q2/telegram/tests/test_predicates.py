@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 
 from django.test import TestCase
+from django.utils import timezone
 
 from ..models import Bot, Job
 
@@ -39,6 +40,8 @@ class JobSelectionPredicatesTests(TestCase):
             chat_id=3,
             raw_input=[],
             raw_output=[],
+            ack_finished_at=now,
+            ack_cleanup_finished_at=now,
             processing_started_at=now,
             processing_finished_at=now,
         )
@@ -49,6 +52,8 @@ class JobSelectionPredicatesTests(TestCase):
             chat_id=4,
             raw_input=[],
             raw_output=[],
+            ack_finished_at=now,
+            ack_cleanup_finished_at=now,
             processing_started_at=now,
             processing_finished_at=now,
             processing_error="something went wrong",
@@ -67,6 +72,21 @@ class JobSelectionPredicatesTests(TestCase):
         self.assertIn(self.failed, qs)
         self.assertNotIn(self.pending, qs)
         self.assertNotIn(self.in_progress, qs)
+
+    def test_uncleaned_job_is_not_deliverable(self):
+        now = timezone.now()
+        uncleaned = Job.objects.create(
+            user_id=1,
+            bot=self.completed.bot,
+            chat_id=5,
+            raw_input=[],
+            raw_output=[],
+            ack_finished_at=now,
+            processing_started_at=now,
+            processing_finished_at=now,
+        )
+
+        self.assertNotIn(uncleaned, Job.objects.ready_for_delivery())
 
 
 class DerivedJobStatesTests(TestCase):
@@ -169,6 +189,8 @@ class DeliveryRetryReadinessTests(TestCase):
             "user_id": 1,
             "raw_input": [],
             "raw_output": [],
+            "ack_finished_at": self.now,
+            "ack_cleanup_finished_at": self.now,
             "processing_started_at": self.now,
             "processing_finished_at": self.now,
         }

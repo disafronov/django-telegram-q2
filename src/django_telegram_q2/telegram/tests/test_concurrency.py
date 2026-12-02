@@ -27,6 +27,7 @@ from ..models import Bot, IntakeBuffer, Job, generate_webhook_secret
 from ..tasks import (
     _manage_webhook_for_bot,
     refresh_bot_identity,
+    telegram_ack_cleanup,
     telegram_deliver,
     telegram_flush_intake_buffers,
     telegram_ingest,
@@ -260,6 +261,7 @@ class ConcurrentClaimPathTests(TransactionTestCase):
         if processed:
             values.update(
                 raw_output=[],
+                ack_cleanup_finished_at=timezone.now(),
                 processing_started_at=timezone.now(),
                 processing_finished_at=timezone.now(),
             )
@@ -575,6 +577,217 @@ class ConcurrentAckTests(TransactionTestCase):
 
         _SilentWorker(seen).run(job_pk=job.pk)
         self.assertEqual(seen, [self.bot.pk])
+
+
+@skipUnless(connection.vendor == "postgresql", "row locks require PostgreSQL")
+class ConcurrentAckCleanupTests(TransactionTestCase):
+    """The cleanup attempt is exclusive and gates the delivery claim."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="cleanup-race-bot",
+            telegram_api_token="telegram-token",
+            telegram_bot_id=333,
+            telegram_usernames=["RaceBot"],
+            ack_reaction="\U0001f914",
+        )
+
+    def job(self, *, user_id: int = 1, processed: bool = True, **overrides) -> Job:
+        values = {
+            "bot": self.bot,
+            "chat_id": 1,
+            "user_id": user_id,
+            "message_id": 1,
+            "raw_input": [],
+            "ack_finished_at": timezone.now(),
+            "ack_reaction": "\U0001f914",
+        }
+        if processed:
+            values.update(
+                raw_output=[],
+                processing_started_at=timezone.now(),
+                processing_finished_at=timezone.now(),
+            )
+        values.update(overrides)
+        return Job.objects.create(**values)
+
+    def run_thread(self, target, errors: list[BaseException]) -> threading.Thread:
+        def wrapper() -> None:
+            try:
+                target()
+            except BaseException as exc:  # pragma: no cover - diagnostics
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=wrapper)
+        thread.start()
+        return thread
+
+    def start_cleanup(
+        self,
+        job: Job,
+        bot: Any,
+        errors: list[BaseException],
+    ) -> threading.Thread:
+        """Run telegram_ack_cleanup in a thread with a blocking Bot transport."""
+        from asgiref.sync import async_to_sync
+
+        def run_bot(_token, action):
+            async def _invoke():
+                return await action(bot)
+
+            return async_to_sync(_invoke)()
+
+        def invoke() -> None:
+            with patch("django_telegram_q2.telegram.tasks.run_bot", run_bot):
+                telegram_ack_cleanup(job.pk)
+
+        return self.run_thread(invoke, errors)
+
+    def test_concurrent_cleanup_removes_the_reaction_once(self):
+        job = self.job()
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[dict] = []
+        errors: list[BaseException] = []
+        holder = self.start_cleanup(
+            job,
+            _BlockingReactionBot(entered, release, calls),
+            errors,
+        )
+        self.assertTrue(entered.wait(10))
+
+        # The duplicate finds the row claimed and leaves the message alone.
+        telegram_ack_cleanup(job.pk)
+
+        release.set()
+        holder.join(10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["reaction"], [])
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_cleanup_finished_at)
+
+    def test_delivery_cannot_claim_while_cleanup_holds_the_row(self):
+        job = self.job()
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        holder = self.start_cleanup(
+            job,
+            _BlockingReactionBot(entered, release, []),
+            errors,
+        )
+        self.assertTrue(entered.wait(10))
+
+        telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNone(job.delivery_started_at)
+        self.assertIsNone(job.ack_cleanup_finished_at)
+
+        release.set()
+        holder.join(10)
+        self.assertEqual(errors, [])
+
+        telegram_deliver(job_pk=job.pk)
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.ack_cleanup_finished_at)
+        self.assertIsNotNone(job.delivery_finished_at)
+
+    def test_admin_retry_waits_for_a_concurrent_cleanup(self):
+        job = self.job()
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        admin_done = threading.Event()
+
+        def run_admin() -> None:
+            try:
+                admin = JobAdmin(Job, AdminSite())
+                admin.message_user = MagicMock()
+                admin.retry_jobs(MagicMock(), Job.objects.filter(pk=job.pk))
+                admin_done.set()
+            finally:
+                connection.close()
+
+        holder = self.start_cleanup(
+            job,
+            _BlockingReactionBot(entered, release, []),
+            errors,
+        )
+        self.assertTrue(entered.wait(10))
+
+        admin_thread = threading.Thread(target=run_admin)
+        admin_thread.start()
+        # The admin reset must wait for the open cleanup transaction instead of
+        # clearing ACK state under it.
+        time.sleep(0.3)
+        job.refresh_from_db()
+        self.assertIsNone(job.ack_cleanup_finished_at)
+        self.assertFalse(admin_done.is_set())
+
+        release.set()
+        holder.join(10)
+        admin_thread.join(10)
+        self.assertEqual(errors, [])
+
+        job.refresh_from_db()
+        self.assertIsNone(job.ack_cleanup_finished_at)
+        self.assertIsNone(job.ack_finished_at)
+
+    def test_cleanup_of_independent_subscribers_overlap(self):
+        blocked = self.job(user_id=1)
+        other = self.job(user_id=2, message_id=2)
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[dict] = []
+        errors: list[BaseException] = []
+        from asgiref.sync import async_to_sync
+
+        blocking = _BlockingReactionBot(entered, release, calls)
+
+        class _PlainReactionBot:
+            async def set_message_reaction(self, **kwargs) -> None:
+                return None
+
+        class _DispatchBot:
+            async def set_message_reaction(self, **kwargs):
+                if kwargs["message_id"] == 2:
+                    return await _PlainReactionBot().set_message_reaction(**kwargs)
+                return await blocking.set_message_reaction(**kwargs)
+
+        def run_bot(_token, action):
+            async def _invoke():
+                return await action(_DispatchBot())
+
+            return async_to_sync(_invoke)()
+
+        def invoke() -> None:
+            telegram_ack_cleanup(blocked.pk)
+
+        with patch("django_telegram_q2.telegram.tasks.run_bot", run_bot):
+            holder = self.run_thread(invoke, errors)
+            self.assertTrue(entered.wait(10))
+
+            # The first cleanup holds only its own Job row, so another
+            # subscriber's cleanup completes while it is still in flight.
+            telegram_ack_cleanup(other.pk)
+
+            other.refresh_from_db()
+            self.assertIsNotNone(other.ack_cleanup_finished_at)
+            blocked.refresh_from_db()
+            self.assertIsNone(blocked.ack_cleanup_finished_at)
+
+            release.set()
+            holder.join(10)
+
+        self.assertEqual(errors, [])
+        blocked.refresh_from_db()
+        self.assertIsNotNone(blocked.ack_cleanup_finished_at)
 
 
 def intake_message(
