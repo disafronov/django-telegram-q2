@@ -725,10 +725,8 @@ class DeliveryIntegrationTests(TestCase):
 
     def test_sends_processing_error_as_message(self):
         transport = FakeTelegramTransport()
-        job = self._job(
-            processing_error="Something went wrong",
-            raw_output=None,
-        )
+        job = self._job()
+        outputs.store_error(job, "Something went wrong")
 
         with transport.patch():
             telegram_deliver(job_pk=job.pk)

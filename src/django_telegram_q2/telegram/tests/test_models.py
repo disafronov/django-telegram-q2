@@ -2,6 +2,7 @@ from aiogram.types import Update
 from aiogram.utils.serialization import deserialize_telegram_object_to_python
 from django.db import IntegrityError, transaction
 from django.test import TestCase
+from django.utils import timezone
 
 from ..models import Bot, IntakeBuffer, Job, generate_webhook_secret
 
@@ -59,6 +60,60 @@ class JobModelTests(TestCase):
                 raw_output=[],
                 processing_finished_at="2024-01-01 00:00:00+00",
             )
+
+
+class JobOutputInvariantTests(TestCase):
+    """A finished processing stage always stores a delivery sequence."""
+
+    def setUp(self):
+        self.bot = Bot.objects.create(
+            name="output-invariant-bot",
+            telegram_api_token="telegram-token",
+        )
+        self.now = timezone.now()
+
+    def create_job(self, **overrides):
+        values = {
+            "user_id": 1,
+            "bot": self.bot,
+            "chat_id": 1,
+            "raw_input": [],
+            "processing_started_at": self.now,
+        }
+        values.update(overrides)
+        return Job.objects.create(**values)
+
+    def test_finished_processing_without_output_is_rejected(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self.create_job(processing_finished_at=self.now)
+
+    def test_finished_processing_error_without_output_is_rejected(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self.create_job(
+                processing_finished_at=self.now,
+                processing_error="handler failed",
+            )
+
+    def test_empty_output_is_a_valid_finished_result(self):
+        job = self.create_job(
+            raw_output=[],
+            processing_finished_at=self.now,
+        )
+
+        self.assertEqual(job.raw_output, [])
+
+    def test_finished_error_with_output_is_valid(self):
+        job = self.create_job(
+            raw_output=[],
+            processing_finished_at=self.now,
+            processing_error="handler failed",
+        )
+
+        self.assertEqual(job.raw_output, [])
+
+    def test_delivery_claim_requires_finished_processing(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self.create_job(delivery_started_at=self.now)
 
 
 class JsonInputStorageTests(TestCase):

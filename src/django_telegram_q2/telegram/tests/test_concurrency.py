@@ -366,6 +366,7 @@ class ConcurrentAdminReopenTests(TransactionTestCase):
 
     def test_admin_retry_waits_for_a_concurrent_later_claim(self):
         historical = self.job(
+            raw_output=[],
             processing_started_at=timezone.now(),
             processing_finished_at=timezone.now(),
             processing_error="failed",

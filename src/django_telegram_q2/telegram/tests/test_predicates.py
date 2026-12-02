@@ -48,6 +48,7 @@ class JobSelectionPredicatesTests(TestCase):
             bot=bot,
             chat_id=4,
             raw_input=[],
+            raw_output=[],
             processing_started_at=now,
             processing_finished_at=now,
             processing_error="something went wrong",
@@ -107,6 +108,7 @@ class DerivedJobStatesTests(TestCase):
             bot=bot,
             chat_id=4,
             raw_input=[],
+            raw_output=[],
             processing_started_at=now,
             processing_finished_at=now,
             processing_error="fail",
@@ -196,7 +198,6 @@ class DeliveryRetryReadinessTests(TestCase):
 
     def test_error_delivery_respects_retry_time(self):
         job = self.job(
-            raw_output=None,
             processing_error="handler failed",
             delivery_next_retry_at=self.now + timedelta(seconds=30),
         )

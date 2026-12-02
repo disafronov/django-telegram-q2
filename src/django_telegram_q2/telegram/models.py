@@ -155,7 +155,6 @@ class JobQuerySet(models.QuerySet["Job"]):
                 Q(delivery_next_retry_at__isnull=True)
                 | Q(delivery_next_retry_at__lte=now)
             )
-            .exclude(raw_output__isnull=True, processing_error__isnull=True)
             .filter(~_earlier_job_exists(Q(delivery_finished_at__isnull=True)))
             .filter(
                 ~_active_stage_claim(
@@ -241,10 +240,10 @@ class Job(models.Model):
     # JSON-compatible aiogram Update payloads, in the order they were accepted.
     raw_input = models.JSONField(default=list)
     # JSON list of serialized aiogram TelegramMethod payloads that still have
-    # to be delivered, in order. [] means a successful result with no
-    # operations. A processing error persists the optional service reaction
-    # removal followed by the error message here as well, so delivery is one
-    # cursor-tracked sequence in both cases (see outputs.store_error).
+    # to be delivered, in order. NULL only while processing has not finished;
+    # a finished Job always stores a list, possibly empty. A processing error
+    # persists the optional service reaction removal followed by the error
+    # message, so delivery is one cursor-tracked sequence in both cases.
     raw_output = models.JSONField(null=True, blank=True)
     delivery_cursor = models.PositiveIntegerField(default=0)
     # Failed delivery attempts for the operation at delivery_cursor, including
@@ -322,6 +321,9 @@ class Job(models.Model):
                     delivery_finished_at__isnull=True,
                 ),
             ),
+            # A finished processing stage always has a persisted output
+            # (enforced by tg_job_processing_finished_requires_output), so the
+            # index condition needs no output or error alternative.
             models.Index(
                 fields=["created_at", "id"],
                 name="tg_job_ready_delivery_idx",
@@ -329,10 +331,6 @@ class Job(models.Model):
                     processing_finished_at__isnull=False,
                     delivery_started_at__isnull=True,
                     delivery_finished_at__isnull=True,
-                )
-                & (
-                    models.Q(raw_output__isnull=False)
-                    | models.Q(processing_error__isnull=False)
                 ),
             ),
             # Per-subscriber FIFO checks look for earlier unfinished Jobs of
@@ -360,13 +358,15 @@ class Job(models.Model):
                 ),
                 name="tg_job_raw_output_requires_processing_finished",
             ),
+            # A finished processing stage always leaves a delivery sequence,
+            # successful or not. An empty list is a valid sequence; NULL is
+            # not. processing_error is only the explanation of a failure.
             models.CheckConstraint(
                 condition=(
                     models.Q(processing_finished_at__isnull=True)
                     | models.Q(raw_output__isnull=False)
-                    | models.Q(processing_error__isnull=False)
                 ),
-                name="tg_job_processing_finished_requires_result_or_error",
+                name="tg_job_processing_finished_requires_output",
             ),
             models.CheckConstraint(
                 condition=(
@@ -380,10 +380,7 @@ class Job(models.Model):
                     models.Q(delivery_started_at__isnull=True)
                     | (
                         models.Q(processing_finished_at__isnull=False)
-                        & (
-                            models.Q(raw_output__isnull=False)
-                            | models.Q(processing_error__isnull=False)
-                        )
+                        & models.Q(raw_output__isnull=False)
                     )
                 ),
                 name="tg_job_delivery_started_requires_output",
