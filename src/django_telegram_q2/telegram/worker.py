@@ -9,13 +9,18 @@ from __future__ import annotations
 import abc
 import logging
 from datetime import timedelta
+from functools import partial
+from typing import Any
 
+from aiogram.methods.base import TelegramMethod
+from aiogram.types import Update
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from ..common.sanitize import sanitize_error
+from . import outputs
 from .models import Job
+from .tasks import enqueue_ack_chain
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +54,8 @@ class Worker(abc.ABC):
             job.save(update_fields=["processing_started_at", "updated_at"])
 
         try:
-            raw_output, error = self.process(bot_id=job.bot_id, raw_input=job.raw_input)
+            updates = [Update.model_validate(payload) for payload in job.raw_input]
+            methods, error = self.process(bot_id=job.bot_id, updates=updates)
         except Exception as exc:
             logger.error(
                 "Worker %s: job %d failed",
@@ -57,9 +63,9 @@ class Worker(abc.ABC):
                 job.pk,
                 exc_info=settings.DEBUG,
             )
-            self._save_result(job, None, str(exc))
+            outputs.store_error(job, str(exc))
             raise
-        self._save_result(job, raw_output, error)
+        self._save_result(job, methods, error)
 
     def _get_job(self, job_pk: int | None) -> Job | None:
         """Return the next Job to process, or ``None``."""
@@ -71,7 +77,10 @@ class Worker(abc.ABC):
         """Lock a specific Job only while it is ready for processing."""
         try:
             job = (
-                Job.objects.select_for_update(skip_locked=True)
+                # Lock only the Job row. Without ``of`` PostgreSQL would also
+                # lock the joined Bot row, serializing unrelated subscribers
+                # that share the bot.
+                Job.objects.select_for_update(skip_locked=True, of=("self",))
                 .ready_for_processing()
                 .select_related("bot", *self.pk_select_related)
                 .get(pk=job_pk)
@@ -88,65 +97,97 @@ class Worker(abc.ABC):
     def _poll_next_job(self) -> Job | None:
         """Find the next pending Job (poll mode)."""
         self._reset_stale_jobs()
-        qs = Job.objects.select_for_update(skip_locked=True)
+        self._recover_ack_chains()
+        # Only the Job row is locked; preloaded relations stay read-only.
+        qs = Job.objects.select_for_update(skip_locked=True, of=("self",))
         if self.poll_filters:
             qs = qs.filter(**self.poll_filters)
         if self.poll_select_related:
             qs = qs.select_related(*self.poll_select_related)
         return qs.ready_for_processing().order_by("created_at", "id").first()
 
+    def _recover_ack_chains(self) -> None:
+        """Re-plan ACK → processing for queue heads whose chain was lost.
+
+        The Q2 chain is the normal scheduling path, but a chain can be lost,
+        for example when a worker dies between executing the ACK task and
+        saving its result. The periodic processing poll re-plans the chain for
+        the processing head of every subscriber queue. Only the head is
+        selected: later Jobs cannot be processed before it anyway, and this
+        keeps recovery from enqueueing one duplicate chain per pending Job on
+        every poll.
+        """
+        queue = Job.objects.awaiting_ack()
+        if self.poll_filters:
+            queue = queue.filter(**self.poll_filters)
+        pks = list(queue.order_by("created_at", "id").values_list("pk", flat=True))
+        for job_pk in pks:
+            # partial() keeps the pk binding explicit for type checkers; the
+            # enqueue itself waits for the claim transaction to commit.
+            transaction.on_commit(partial(enqueue_ack_chain, job_pk))
+
     def _reset_stale_jobs(self) -> None:
         """Unstick Jobs that were claimed but never finished."""
         stale_cutoff = timezone.now() - timedelta(
             seconds=settings.Q2_PROCESSING_STALE_JOB_SECONDS
         )
-        Job.objects.select_for_update(skip_locked=True).stale_processing(
+        Job.objects.select_for_update(skip_locked=True, of=("self",)).stale_processing(
             stale_cutoff
         ).update(processing_started_at=None, updated_at=timezone.now())
 
-    def _save_result(self, job: Job, raw_output: str | None, error: str | None) -> None:
+    def _save_result(
+        self,
+        job: Job,
+        methods: list[TelegramMethod[Any]] | None,
+        error: str | None,
+    ) -> None:
         """Persist the processing outcome on *job*."""
         if error is not None:
-            job.processing_error = sanitize_error(error)
-            job.processing_finished_at = timezone.now()
-            job.save(
-                update_fields=[
-                    "processing_error",
-                    "processing_finished_at",
-                    "updated_at",
-                ]
-            )
+            outputs.store_error(job, error)
             return
 
-        if (
-            raw_output is not None
-        ):  # pragma: no branch — both-None blocked by db constraint
-            logger.info(
-                "Worker %s: job %d completed (%d chars)",
+        if methods is None:
+            message = "process() returned None without an error"
+            outputs.store_error(job, message)
+            raise ValueError(message)
+
+        try:
+            outputs.store_result(job, methods)
+        except Exception as exc:
+            logger.error(
+                "Worker %s: job %d result serialization failed",
                 type(self).__name__,
                 job.pk,
-                len(raw_output),
+                exc_info=settings.DEBUG,
             )
+            outputs.store_error(job, str(exc))
+            raise
 
-        job.raw_output = raw_output
-        job.processing_finished_at = timezone.now()
-        job.save(
-            update_fields=[
-                "raw_output",
-                "processing_error",
-                "processing_finished_at",
-                "updated_at",
-            ]
+        logger.info(
+            "Worker %s: job %d completed (%d operation(s))",
+            type(self).__name__,
+            job.pk,
+            len(methods),
         )
 
     @abc.abstractmethod
-    def process(self, *, bot_id: int, raw_input: str) -> tuple[str | None, str | None]:
-        """Business logic — return ``(raw_output, error)``.
+    def process(
+        self,
+        *,
+        bot_id: int,
+        updates: list[Update],
+    ) -> tuple[list[TelegramMethod[Any]] | None, str | None]:
+        """Business logic — return ``(methods, error)``.
 
-        Subclasses receive the minimum required data (``bot_id``, ``raw_input``)
-        rather than the full ``Job`` model, keeping the package boundary clean.
+        Subclasses receive the minimum required data (``bot_id`` and the
+        restored aiogram updates) rather than the full ``Job`` model, keeping
+        the package boundary clean. Updates are deserialized from the stored
+        JSON payloads before this method is called, inside the same error
+        handling block that persists processing failures.
 
-        Return ``(result, None)`` on success.
-        Return ``(None, error_message)`` on handled error (no re-raise).
-        Raise an exception on unexpected failure (re-raised by :meth:`run`).
+        Return ``([], None)`` for a successful result with no outgoing
+        operations. Return ``([method, ...], None)`` for a successful result
+        with native aiogram methods. Return ``(None, error_message)`` on a
+        handled error (no re-raise). Raise an exception on unexpected failure
+        (re-raised by :meth:`run`).
         """

@@ -772,7 +772,7 @@ wheels = [
 
 [[package]]
 name = "django-telegram-q2"
-version = "1.1.2"
+version = "2.0.0rc1"
 source = { editable = "." }
 dependencies = [
     { name = "aiogram" },
@@ -804,7 +804,7 @@ requires-dist = [
     { name = "aiogram", specifier = ">=3.34.0,<4.0.0" },
     { name = "cryptography", specifier = ">=50.0.2,<52.0.0" },
     { name = "django", specifier = ">=5.2.18,<6.0" },
-    { name = "django-q2", specifier = ">=1.0.0,<2.0.0" },
+    { name = "django-q2", specifier = ">=1.11.1,<2.0.0" },
 ]
 
 [package.metadata.requires-dev]
