@@ -1,6 +1,6 @@
 from unittest.mock import patch
 
-from django.conf import settings
+from django.db import transaction
 from django.test import TestCase
 
 from ..models import Bot, Job
@@ -18,35 +18,69 @@ class SignalOrchestrationTests(TestCase):
         "django_telegram_q2.telegram.signals.transaction.on_commit",
         side_effect=lambda fn: fn(),
     )
-    @patch("django_telegram_q2.telegram.signals.async_task")
-    def test_created_schedules_worker(self, mock_async_task, mock_on_commit):
+    @patch("django_telegram_q2.telegram.signals.enqueue_ack_chain")
+    def test_created_schedules_ack_chain_once(self, mock_chain, mock_on_commit):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
-            raw_input="hello",
+            chat_id=123,
+            raw_input=[],
         )
-        self.assertEqual(mock_async_task.call_count, 2)
-        mock_async_task.assert_any_call(
-            "django_telegram_q2.telegram.tasks.telegram_ack", job.pk
-        )
-        mock_async_task.assert_any_call(settings.Q2_PROCESSING_FUNC, job.pk)
+
+        mock_on_commit.assert_called_once()
+        mock_chain.assert_called_once_with(job.pk)
+
+    @patch("django_telegram_q2.telegram.signals.enqueue_ack_chain")
+    def test_chain_is_scheduled_only_after_commit(self, mock_chain):
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            job = Job.objects.create(
+                user_id=1,
+                bot=self.bot,
+                chat_id=123,
+                raw_input=[],
+            )
+
+        self.assertEqual(len(callbacks), 1)
+        mock_chain.assert_not_called()
+
+        callbacks[0]()
+
+        mock_chain.assert_called_once_with(job.pk)
+
+    @patch("django_telegram_q2.telegram.signals.enqueue_ack_chain")
+    def test_rollback_schedules_nothing(self, mock_chain):
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            with self.assertRaises(RuntimeError):
+                with transaction.atomic():
+                    Job.objects.create(
+                        user_id=1,
+                        bot=self.bot,
+                        chat_id=123,
+                        raw_input=[],
+                    )
+                    raise RuntimeError("rollback")
+
+        self.assertEqual(callbacks, [])
+        mock_chain.assert_not_called()
+        self.assertFalse(Job.objects.exists())
 
     @patch(
         "django_telegram_q2.telegram.signals.transaction.on_commit",
         side_effect=lambda fn: fn(),
     )
-    @patch("django_telegram_q2.telegram.signals.async_task")
+    @patch("django_telegram_q2.telegram.signals.enqueue_delivery")
     def test_processing_finished_schedules_delivery(
-        self, mock_async_task, mock_on_commit
+        self, mock_enqueue_delivery, mock_on_commit
     ):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
-            raw_input="hello",
+            chat_id=123,
+            raw_input=[],
         )
-        mock_async_task.reset_mock()
+        mock_enqueue_delivery.reset_mock()
 
-        job.raw_output = "some output"
+        job.raw_output = []
         job.processing_started_at = job.created_at
         job.processing_finished_at = job.created_at
         job.save(
@@ -57,24 +91,25 @@ class SignalOrchestrationTests(TestCase):
             ]
         )
 
-        mock_async_task.assert_called_once_with(
-            "django_telegram_q2.telegram.tasks.telegram_deliver", job.pk
-        )
+        mock_enqueue_delivery.assert_called_once_with(job.pk)
 
     @patch(
         "django_telegram_q2.telegram.signals.transaction.on_commit",
         side_effect=lambda fn: fn(),
     )
-    @patch("django_telegram_q2.telegram.signals.async_task")
-    def test_other_update_does_not_schedule(self, mock_async_task, mock_on_commit):
+    @patch("django_telegram_q2.telegram.signals.enqueue_delivery")
+    def test_other_update_does_not_schedule(
+        self, mock_enqueue_delivery, mock_on_commit
+    ):
         job = Job.objects.create(
+            user_id=1,
             bot=self.bot,
-            reply_target="123",
-            raw_input="hello",
+            chat_id=123,
+            raw_input=[],
         )
-        mock_async_task.reset_mock()
+        mock_enqueue_delivery.reset_mock()
 
-        job.reply_target = "456"
-        job.save(update_fields=["reply_target"])
+        job.chat_id = "456"
+        job.save(update_fields=["chat_id"])
 
-        mock_async_task.assert_not_called()
+        mock_enqueue_delivery.assert_not_called()

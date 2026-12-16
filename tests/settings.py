@@ -1,6 +1,7 @@
 """Test settings for django-telegram-q2 standalone testing."""
 
 import os
+import tempfile
 
 os.environ["FIELD_ENCRYPTION_KEY"] = (
     "0" * 64  # 256-bit key hex for AES-SIV, deterministic for tests
@@ -13,8 +14,8 @@ ROOT_URLCONF = "tests.urls"
 
 WEBHOOK_COOLDOWN_SECONDS = 300
 WEBHOOK_FALLBACK_PENDING_THRESHOLD = 5
-TELEGRAM_ACK_REACTION = "\U0001f914"
-TELEGRAM_INTAKE_DEBOUNCE_SECONDS = 10
+TELEGRAM_ATTACHMENT_STORAGE_BACKEND = "database"
+TELEGRAM_ATTACHMENT_STORAGE = "attachments"
 
 Q2_PROCESSING_FUNC = "tests.dummy_processing.dummy_processing"
 Q2_PROCESSING_STALE_JOB_SECONDS = 3600
@@ -85,6 +86,26 @@ TEMPLATES = [
 ]
 
 STATIC_URL = "/static/"
+
+MEDIA_ROOT = tempfile.mkdtemp(prefix="django-telegram-q2-test-media-")
+# A second attachment storage alias with a distinct location, used to verify
+# that stored attachments keep using the alias they were written with.
+ATTACHMENTS_ALT_ROOT = tempfile.mkdtemp(prefix="django-telegram-q2-test-media-alt-")
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+    },
+    "attachments": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "attachments_alt": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+        "OPTIONS": {"location": ATTACHMENTS_ALT_ROOT},
+    },
+}
 
 USE_TZ = True
 TIME_ZONE = "UTC"
