@@ -29,24 +29,3 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          CONFIG__MODEL: ${{ vars.PR_AGENT_MODEL || 'opencode_go/deepseek-v4.1-flash' }}
-          CONFIG__FALLBACK_MODELS: ${{ vars.PR_AGENT_FALLBACK_MODELS || '[]' }}
-          CONFIG__CUSTOM_MODEL_MAX_TOKENS: ${{ vars.PR_AGENT_CUSTOM_MODEL_MAX_TOKENS || '-1' }}
-          CONFIG__REASONING_EFFORT: ${{ vars.PR_AGENT_REASONING_EFFORT || 'medium' }}
-          CONFIG__AI_TIMEOUT: ${{ vars.PR_AGENT_AI_TIMEOUT || '120' }}
-          CONFIG__SKIP_UNCHANGED_DIFF: "true"
-          LITELLM__ADD_SESSION_ID_TO_REQUESTS: "true"
-          GITHUB_ACTION_CONFIG__AUTO_REVIEW: ${{ vars.PR_AGENT_AUTO_REVIEW || 'true' }}
-          GITHUB_ACTION_CONFIG__AUTO_DESCRIBE: ${{ vars.PR_AGENT_AUTO_DESCRIBE || 'false' }}
-          GITHUB_ACTION_CONFIG__AUTO_IMPROVE: ${{ vars.PR_AGENT_AUTO_IMPROVE || 'false' }}
-          GITHUB_ACTION_CONFIG__PR_ACTIONS: '["opened", "reopened", "ready_for_review"]'
-          GITHUB_ACTION_CONFIG__HANDLE_PUSH_TRIGGER: "true"
-          GITHUB_ACTION_CONFIG__PUSH_TRIGGER_IGNORE_BOT_COMMITS: "false"
-          GITHUB_ACTION_CONFIG__PUSH_TRIGGER_IGNORE_MERGE_COMMITS: "true"
-          GITHUB_ACTION_CONFIG__PUSH_COMMANDS: >-
-            ${{ (vars.PR_AGENT_AUTO_REVIEW || 'true') == 'true'
-                && ((vars.PR_AGENT_INCREMENTAL_REVIEW || 'true') == 'true'
-                    && '["/review -i"]'
-                    || '["/review"]')
-                || '[]' }}
-          GITHUB_ACTION_CONFIG__FAIL_ON_COMMAND_ERRORS: "true"
