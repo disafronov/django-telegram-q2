@@ -1,0 +1,131 @@
+---
+name: Publish PyPI
+
+"on":
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: pypi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      repository-url: ${{ steps.tag.outputs.repository-url }}
+      publishable: ${{ steps.manifest.outputs.publishable }}
+    steps:
+      - name: Validate tag and select package index
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "::error::Invalid release tag: $TAG"
+            exit 1
+          fi
+          version="${TAG#v}"
+          if [[ "$version" == *-rc.* ]]; then
+            version="${version/-rc./rc}"
+            repository_url="https://test.pypi.org/legacy/"
+          else
+            repository_url="https://upload.pypi.org/legacy/"
+          fi
+          {
+            echo "version=$version"
+            echo "repository-url=$repository_url"
+          } >> "$GITHUB_OUTPUT"
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Detect package manifest
+        id: manifest
+        shell: bash
+        run: |
+          if [[ -f pyproject.toml ]]; then
+            echo "publishable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publishable=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No pyproject.toml in this repository, skipping PyPI publish"
+          fi
+
+  build:
+    name: Build distributions
+    needs: validate
+    if: needs.validate.outputs.publishable == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify package version
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          with Path("pyproject.toml").open("rb") as stream:
+              project = tomllib.load(stream)["project"]
+          actual = project.get("version")
+          expected = os.environ["EXPECTED_VERSION"]
+          if actual != expected:
+              raise SystemExit(
+                  f"Package version mismatch: tag requires {expected!r}, "
+                  f"pyproject.toml has {actual!r}"
+              )
+          print(f"Package version verified: {actual}")
+          PY
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Build source and wheel distributions
+        run: uv build
+
+      - name: Validate distributions
+        run: uvx --from twine twine check --strict dist/*
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v7
+        with:
+          name: pypi-distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish distribution
+    needs: [validate, build]
+    if: needs.validate.outputs.publishable == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - name: Download verified distributions
+        uses: actions/download-artifact@v8
+        with:
+          name: pypi-distributions
+          path: dist/
+
+      - name: Publish through Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          repository-url: ${{ needs.validate.outputs.repository-url }}
