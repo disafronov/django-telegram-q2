@@ -12,8 +12,9 @@ concurrency:
 
 jobs:
   validate:
+    if: ${{ !github.event.repository.private }}
     name: Validate release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
@@ -62,7 +63,7 @@ jobs:
     name: Build distributions
     needs: validate
     if: needs.validate.outputs.publishable == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
@@ -114,7 +115,7 @@ jobs:
     name: Publish distribution
     needs: [validate, build]
     if: needs.validate.outputs.publishable == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       id-token: write
     steps:
